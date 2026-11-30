@@ -2,6 +2,12 @@
 
 Bản demo web theo proposal **Agent xác minh thanh toán đúng quầy**. Có ba quầy ở hai sảnh, hóa đơn thu ngân và sổ giao dịch mô phỏng.
 
+## Bật Gemini cho agent
+
+Đặt `GEMINI_API_KEY` trong môi trường của backend trước khi khởi động Python hoặc Node.js. Worker đọc cùng tên biến từ secret của môi trường triển khai. Mặc định agent dùng `gemini-3.1-flash-lite` qua Gemini REST API. Có thể đổi model bằng `GEMINI_MODEL`. [Hướng dẫn nhập khóa trên Windows](HUONG-DAN-CAI-DAT.md) · [Tạo khóa trong Google AI Studio](https://aistudio.google.com/apikey).
+
+Khi tìm quầy theo vị trí, backend gửi độ sai số và khoảng cách tới các quầy mang nhãn tạm như `counter_1`. Gemini chọn một quầy hoặc yêu cầu thêm căn cứ. Backend chỉ đề xuất quầy khi kết quả đồng ý với xếp hạng cục bộ và vị trí đủ rõ. Khi API lỗi, khách có thể chọn quầy hoặc tra mã trên phiếu. Khi chạy demo thiếu khóa, hệ thống dùng xếp hạng cục bộ.
+
 ## Chạy backend Python
 
 Dùng Python 3.11 trở lên. Từ thư mục này, chuẩn bị tài nguyên QR cho trình duyệt nếu chưa cài rồi chạy máy chủ.
@@ -15,6 +21,7 @@ Mở [http://127.0.0.1:8788](http://127.0.0.1:8788). Python phục vụ giao di�
 
 - `python_backend/app.py` chứa các route `/api/agent/suggest`, `/api/agent/check` và `/api/agent/confirm`.
 - `python_backend/agent.py` xếp hạng quầy bằng logistic regression, đối chiếu QR và tạo bản duyệt giao dịch.
+- `python_backend/gemini.py` gọi Gemini từ Python. Bản Node.js và Worker dùng hàm `geminiLocationChoice` trong `server/worker.mjs`.
 - `python_backend/store.py` ghi hóa đơn và giao dịch trong phiên SQLite. Hai lượt xác nhận cùng bản duyệt dùng chung một biên nhận.
 
 Chạy kiểm thử bằng `python -B -m unittest discover -s python_backend/tests`. Có thể chọn cổng và cơ sở dữ liệu qua `--port` và `--database`.

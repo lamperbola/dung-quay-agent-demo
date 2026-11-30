@@ -30,19 +30,27 @@ npm.cmd --version
    npm.cmd ci
    ```
 
-3. Khởi động máy chủ Python.
+3. Để bật Gemini, tạo khóa trong [Google AI Studio](https://aistudio.google.com/apikey). Chạy lệnh sau trong PowerShell và dán khóa khi được hỏi. Khóa có hiệu lực trong phiên PowerShell này. Máy chủ cần kết nối mạng khi gọi Gemini.
+
+   ```powershell
+   $env:GEMINI_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Gemini API key' -AsSecureString)).Password
+   ```
+
+   Model mặc định là `gemini-3.1-flash-lite`. Để chọn model khác, đặt `$env:GEMINI_MODEL` trước khi chạy máy chủ. Có thể bỏ qua bước nhập khóa khi muốn thử xếp hạng cục bộ.
+
+4. Khởi động máy chủ Python trong cùng cửa sổ.
 
    ```powershell
    python -B -m python_backend.app
    ```
 
-4. Khi PowerShell hiện dòng `Đúng Quầy · Python · http://127.0.0.1:8788`, mở [bản demo Đúng Quầy](http://127.0.0.1:8788/) trong trình duyệt trên cùng máy. Giữ cửa sổ PowerShell mở trong lúc dùng.
+5. Khi PowerShell hiện dòng `Đúng Quầy · Python · http://127.0.0.1:8788`, mở [bản demo Đúng Quầy](http://127.0.0.1:8788/) trong trình duyệt trên cùng máy. Giữ cửa sổ PowerShell mở trong lúc dùng.
 
 Bấm **Ctrl+C** trong PowerShell để dừng máy chủ. Hóa đơn và giao dịch mô phỏng được ghi trong `.data/dung-quay-python.sqlite3` theo phiên trình duyệt.
 
 ## Kiểm tra và xử lý lỗi
 
-Mở một cửa sổ PowerShell tại thư mục dự án để chạy 8 kiểm thử API.
+Mở một cửa sổ PowerShell tại thư mục dự án để chạy các kiểm thử API. Bộ kiểm thử mô phỏng phản hồi Gemini và chạy được khi chưa có khóa.
 
 ```powershell
 python -B -m unittest discover -s python_backend/tests -v
@@ -55,5 +63,6 @@ python -B -m unittest discover -s python_backend/tests -v
 | Máy chủ báo thiếu tài nguyên QR | Chạy `npm.cmd ci` trong thư mục dự án rồi khởi động lại. |
 | Cổng 8788 đang được sử dụng | Chạy `python -B -m python_backend.app --port 8792` và mở [demo ở cổng 8792](http://127.0.0.1:8792/). |
 | Trình duyệt báo không kết nối được | Kiểm tra máy chủ còn chạy và mở đúng địa chỉ in trong PowerShell. |
+| Agent báo chưa lấy được đề xuất từ Gemini | Kiểm tra kết nối, khóa API, quyền dùng model và hạn mức trong Google AI Studio. Khởi động lại máy chủ sau khi đổi biến môi trường. |
 
 [Xem hướng dẫn sử dụng](HUONG-DAN-SU-DUNG.md).

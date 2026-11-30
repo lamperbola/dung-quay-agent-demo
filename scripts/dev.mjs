@@ -24,7 +24,7 @@ const server = createServer(async (incoming, outgoing) => {
       options.duplex = "half";
     }
     const request = new Request("http://" + incoming.headers.host + incoming.url, options);
-    const response = await handle(request, store, assets);
+    const response = await handle(request, store, assets, process.env);
     outgoing.writeHead(response.status, Object.fromEntries(response.headers));
     outgoing.end(response.body ? Buffer.from(await response.arrayBuffer()) : undefined);
   } catch (error) {

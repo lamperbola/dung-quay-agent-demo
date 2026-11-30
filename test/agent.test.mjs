@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { demoPayload, handle, memoryStore, parseQr } from "../server/worker.mjs";
 
-function client(store = memoryStore()) {
+function client(store = memoryStore(), env = {}) {
   let cookie;
   return async (endpoint, input, expected = 200) => {
     const headers = cookie ? { Cookie: cookie } : {};
@@ -12,7 +12,7 @@ function client(store = memoryStore()) {
       headers,
       body: input === undefined ? undefined : JSON.stringify(input),
     });
-    const response = await handle(request, store, {});
+    const response = await handle(request, store, {}, env);
     const setCookie = response.headers.get("Set-Cookie");
     if (setCookie) cookie = setCookie.split(";")[0];
     const body = await response.json();
@@ -139,4 +139,41 @@ test("Validates the synthetic QR format and compares the checksum", () => {
   assert.equal(parseQr({ payload: valid }).amount, null);
   assert.match(parseQr({ payload: valid.replace("2101", "2102") }).problem, /CRC/);
   assert.ok(parseQr({ payload: "QDEMO1|INVOICE|DEMO-PAYEE-2101|10000001|A-123|0000" }).problem);
+});
+
+test("Uses Gemini distance evidence and asks for input on ambiguity, disagreement or API failure", async (t) => {
+  let choice = "counter_1";
+  let status = 200;
+  const remote = t.mock.method(globalThis, "fetch", async () => Response.json({
+    candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({ choice }) }] } }],
+  }, { status }));
+  const call = client(memoryStore(), { GEMINI_API_KEY: "test-key", GEMINI_MODEL: "gemini-demo-test" });
+  const near = { ...nearCom, qr: registered, amount: 42000 };
+  const suggestion = await call("agent/suggest", near);
+  assert.equal(suggestion.merchant.id, "com-goc-san");
+  assert.ok(suggestion.trace.some((event) => event.tool === "gemini"));
+  const [url, options] = remote.mock.calls[0].arguments;
+  assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-demo-test:generateContent");
+  assert.equal(options.headers["x-goog-api-key"], "test-key");
+  const evidence = JSON.parse(JSON.parse(options.body).contents[0].parts[0].text);
+  assert.deepEqual(evidence, { accuracyM: 7, counters: [
+    { id: "counter_1", distanceM: 4 }, { id: "counter_2", distanceM: 14 },
+  ] });
+  assert.equal((await call("agent/check", { ...near, location: "between" })).status, "needs_context");
+  for (choice of ["ask", "counter_2", "unknown"]) {
+    const check = await call("agent/check", near);
+    assert.equal(check.status, "needs_context");
+    assert.equal(check.preview, undefined);
+  }
+  status = 429;
+  assert.equal((await call("agent/suggest", near)).status, "needs_context");
+  const count = remote.mock.callCount();
+  await call("agent/suggest", {});
+  await call("agent/suggest", { ...near, merchant: "com-goc-san" });
+  const order = "A-4901";
+  const qr = payload(await call("qr?kind=wrong-payee&order=" + order));
+  assert.equal((await call("agent/check", { ...near, order, qr })).status, "mismatch");
+  const { preview } = await call("agent/check", { ...near, order });
+  await call("agent/confirm", { confirmed: true, draft: preview.id });
+  assert.equal(remote.mock.callCount(), count);
 });

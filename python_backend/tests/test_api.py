@@ -1,4 +1,5 @@
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPConnection
@@ -18,7 +19,8 @@ class PythonApiTest(TestCase):
         temporary = TemporaryDirectory(prefix="dung-quay-python-test-")
         cls.addClassCleanup(temporary.cleanup)
         cls.database = Path(temporary.name) / "test.sqlite3"
-        cls.server = DemoServer(0, cls.database)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            cls.server = DemoServer(0, cls.database)
         cls.addClassCleanup(cls.server.server_close)
         thread = Thread(target=cls.server.serve_forever, daemon=True)
         thread.start()
@@ -150,3 +152,44 @@ class PythonApiTest(TestCase):
         self.call("agent/suggest", [], status=400)
         self.call("agent/suggest", {"order": "x" * 9000}, status=413)
         self.call("agent/suggest", {}, headers={"Origin": "https://example.invalid"}, status=403)
+
+    def test_gemini_location_choice_and_local_payment_checks(self):
+        near = {"location": "near-com", "history": True, "qr": {"kind": "registered"}, "amount": 42000}
+        with patch.object(self.server, "gemini_key", "test-key"), patch(
+            "python_backend.gemini.HTTPSConnection"
+        ) as connect:
+            conn = connect.return_value
+            response = conn.getresponse.return_value.__enter__.return_value
+            response.status = 200
+
+            def reply(choice):
+                response.read.return_value = json.dumps({"candidates": [{"finishReason": "STOP",
+                    "content": {"parts": [{"text": json.dumps({"choice": choice})}]}}]}).encode()
+
+            reply("counter_1")
+            suggestion = self.call("agent/suggest", near)
+            self.assertEqual(suggestion["merchant"]["id"], "com-goc-san")
+            self.assertIn("gemini", [event["tool"] for event in suggestion["trace"]])
+            method, path, body, headers = conn.request.call_args.args
+            self.assertEqual(connect.call_args.args, ("generativelanguage.googleapis.com",))
+            self.assertEqual((method, path), ("POST", f"/v1beta/models/{self.server.gemini_model}:generateContent"))
+            self.assertEqual(headers["x-goog-api-key"], "test-key")
+            evidence = json.loads(json.loads(body)["contents"][0]["parts"][0]["text"])
+            self.assertEqual(evidence, {"accuracyM": 7, "counters": [
+                {"id": "counter_1", "distanceM": 4}, {"id": "counter_2", "distanceM": 14},
+            ]})
+            self.assertEqual(self.call("agent/check", {**near, "location": "between"})["status"], "needs_context")
+            for choice in ("ask", "counter_2", "unknown"):
+                reply(choice)
+                result = self.call("agent/check", near)
+                self.assertEqual(result["status"], "needs_context")
+                self.assertNotIn("preview", result)
+            response.status = 429
+            self.assertEqual(self.call("agent/suggest", near)["status"], "needs_context")
+            calls = conn.request.call_count
+            self.assertEqual(self.call("agent/suggest", {})["status"], "needs_context")
+            self.call("agent/suggest", {**near, "merchant": "com-goc-san"})
+            self.assertEqual(self.check("wrong-payee", location="near-com")["status"], "mismatch")
+            draft = self.check(location="near-com")["preview"]
+            self.call("agent/confirm", {"confirmed": True, "draft": draft["id"]})
+            self.assertEqual(conn.request.call_count, calls)

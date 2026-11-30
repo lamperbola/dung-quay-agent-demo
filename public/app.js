@@ -520,7 +520,7 @@ const root = document.querySelector("#app");
         <h2 id="privacy-title">Quyền riêng tư</h2>
         <label class="switch"><input name="location" type="checkbox" ${state.locationAllowed ? "checked" : ""}> Dùng vị trí mô phỏng trong phiên</label>
         <label class="switch"><input name="history" type="checkbox" ${state.historyAllowed && !state.data.historyCleared ? "checked" : ""} ${state.data.historyCleared ? "disabled" : ""}> Dùng lịch sử mẫu để gợi ý</label>
-        <p class="muted">Demo dùng vị trí có sẵn tại căn tin. Ảnh QR được đọc trên thiết bị.</p>
+        <p class="muted">Khi bật vị trí và máy chủ có Gemini, agent gửi khoảng cách mô phỏng đến từng quầy cùng độ sai số. Ảnh QR được đọc trên thiết bị.</p>
         <div class="actions"><button class="btn primary" type="submit">Áp dụng</button>
           <button type="button" class="btn danger" data-action="clear-history" ${state.data.historyCleared ? "disabled" : ""}>${state.data.historyCleared ? "Đã xóa lịch sử mẫu" : "Xóa lịch sử mẫu"}</button>
           <button type="button" class="btn" data-action="close-privacy">Đóng</button>

@@ -1,10 +1,12 @@
 """Run the shared Đúng Quầy UI and agent API on a local Python server."""
 
 import argparse
+from functools import partial
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+import os
 from pathlib import Path
 import sqlite3
 from urllib.parse import parse_qs, urlsplit
@@ -14,6 +16,7 @@ from .agent import (
     SESSION_ID, RequestError, check_qr, clear_history, confirm, create_invoice, sample_qr, suggest,
 )
 from .demo_data import bootstrap, fresh_session
+from .gemini import DEFAULT_MODEL, location_choice
 from .store import SESSION_TTL, SessionStore
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -64,6 +67,8 @@ class DemoServer(ThreadingHTTPServer):
     def __init__(self, port, database):
         self.assets = load_assets()
         self.store = SessionStore(database)
+        self.gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        self.gemini_model = os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL
         super().__init__(("127.0.0.1", port), DemoHandler)
 
 
@@ -120,6 +125,9 @@ class DemoHandler(BaseHTTPRequestHandler):
         action = POST_ROUTES.get(route)
         if action is None:
             raise RequestError("Không tìm thấy API này.", 404)
+        if action in (suggest, check_qr):
+            choice = location_choice(data, self.server.gemini_key, self.server.gemini_model)
+            action = partial(action, location_choice=choice)
         return self.server.store.update(session_id, action, data), cookie
 
     @staticmethod

@@ -140,7 +140,45 @@ function nearby(location, withHistory) {
   }).filter(({ distance }) => distance <= maxDistance).sort((a, b) => b.score - a.score || a.distance - b.distance);
 }
 
-function resolveIntent(state, input, trace) {
+async function geminiLocationChoice(input, env) {
+  const location = locations.find((item) => item.id === input.location);
+  const key = env.GEMINI_API_KEY?.trim();
+  if (!key || !location || input.merchant || normalizeOrder(input.order)) return null;
+  const model = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
+  if (!/^[A-Za-z0-9._-]+$/.test(model)) return "unavailable";
+  const aliases = new Map([["ask", "ask"]]);
+  const counters = nearby(location, false).map(({ shop, distance }, index) => {
+    const id = "counter_" + (index + 1);
+    aliases.set(id, shop.id);
+    return { id, distanceM: Math.round(distance * 10) / 10 };
+  });
+  const instruction = "Choose the counter most consistent with the distance measurements. " +
+    "Return ask if there is no clear winner or multiple counters are within the accuracy radius.";
+  const payload = {
+    systemInstruction: { parts: [{ text: instruction }] },
+    contents: [{ role: "user", parts: [{ text: JSON.stringify({ accuracyM: location.accuracy, counters }) }] }],
+    generationConfig: { maxOutputTokens: 512, responseMimeType: "application/json", responseSchema: {
+      type: "OBJECT", required: ["choice"],
+      properties: { choice: { type: "STRING", enum: [...aliases.keys()] } },
+    } },
+  };
+  try {
+    const response = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent", {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(6000),
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) return "unavailable";
+    const candidate = (await response.json()).candidates?.[0];
+    if (candidate?.finishReason !== "STOP") return "unavailable";
+    const output = candidate.content.parts.filter((part) => !part.thought).map((part) => part.text).join("");
+    return aliases.get(JSON.parse(output).choice) ?? "unavailable";
+  } catch {
+    return "unavailable";
+  }
+}
+
+function resolveIntent(state, input, trace, locationChoice) {
   const code = normalizeOrder(input.order);
   const manual = input.merchant ? shopById(input.merchant) : null;
   const location = input.location ? locations.find((item) => item.id === input.location) : null;
@@ -176,11 +214,21 @@ function resolveIntent(state, input, trace) {
   const [first, second] = ranked;
   const overlaps = second && first.distance <= location.accuracy && second.distance <= location.accuracy;
   const tooClose = second && first.score - second.score < .10;
-  if (!first || overlaps || tooClose || first.distance > location.accuracy + 12) {
+  if (locationChoice == null) {
+    addTrace(trace, "local_ranker", "Đề xuất cục bộ", "Máy chủ đang dùng mô hình xếp hạng cục bộ.");
+  } else {
+    const selected = shopById(locationChoice);
+    let message = "Chưa lấy được đề xuất từ Gemini. Hãy dùng mã trên phiếu hoặc chọn quầy.";
+    if (selected) message = "Gemini đề xuất " + selected.name + " từ khoảng cách và sai số mô phỏng.";
+    if (locationChoice === "ask") message = "Gemini cần thêm căn cứ để xác định quầy.";
+    addTrace(trace, "gemini", "Tham khảo Gemini", message);
+  }
+  const disagrees = locationChoice != null && locationChoice !== first?.shop.id;
+  if (!first || overlaps || tooClose || first.distance > location.accuracy + 12 || disagrees) {
     const candidates = ranked.map((entry) => entry.shop);
     const prompt = overlaps
       ? "Cả hai quầy cùng nằm trong vùng sai số. Nhập mã trên phiếu hoặc chọn đúng quầy."
-      : "Vị trí chưa đủ rõ. Nhập mã đơn hoặc chọn quầy để tiếp tục.";
+      : "Nhập mã trên phiếu hoặc chọn quầy để xác định nơi thanh toán.";
     addTrace(trace, "request_context", "Yêu cầu thêm căn cứ", prompt);
     return { prompt, candidates: candidates.length ? candidates : shops };
   }
@@ -252,9 +300,9 @@ function field(label, expected, observed, status) {
   return { label, expected, observed, status };
 }
 
-function checkQr(state, input, now) {
+function checkQr(state, input, now, locationChoice) {
   const trace = [];
-  const intent = resolveIntent(state, input, trace);
+  const intent = resolveIntent(state, input, trace, locationChoice);
   const context = suggestion(state, intent, input, trace);
   if (!intent.shop) return context;
 
@@ -491,7 +539,7 @@ function sessionOverview(state) {
   };
 }
 
-export async function handle(request, store, assets) {
+export async function handle(request, store, assets, env = {}) {
   const url = new URL(request.url);
   const route = url.pathname;
   if (!route.startsWith("/api/")) {
@@ -518,19 +566,21 @@ export async function handle(request, store, assets) {
     if (origin && origin !== url.origin && request.headers.get("sec-fetch-site") !== "same-origin") throw new RequestError("Yêu cầu cần đến từ trang demo.", 403);
     const input = await bodyJson(request);
     if (route === "/api/session/new") return json(sessionOverview(freshSession()), 200, cookie);
+    const locationChoice = route === "/api/agent/suggest" || route === "/api/agent/check"
+      ? await geminiLocationChoice(input, env) : null;
     const now = Date.now();
 
     const result = await transact(store, session, (state) => {
       switch (route) {
         case "/api/agent/suggest": {
           const trace = [];
-          const choice = resolveIntent(state, input, trace);
+          const choice = resolveIntent(state, input, trace, locationChoice);
           state.draft = null;
           return suggestion(state, choice, input, trace);
         }
         case "/api/agent/check":
           state.draft = null;
-          return checkQr(state, input, now);
+          return checkQr(state, input, now, locationChoice);
         case "/api/agent/confirm":
           return confirm(state, input, now);
         case "/api/cashier/invoices": {
@@ -564,6 +614,6 @@ export default {
     if (!env.DB && new URL(request.url).pathname.startsWith("/api/")) {
       return json({ error: "Kho dữ liệu demo chưa sẵn sàng." }, 503);
     }
-    return handle(request, env.DB ? d1Store(env.DB) : null, SITE_ASSETS);
+    return handle(request, env.DB ? d1Store(env.DB) : null, SITE_ASSETS, env);
   },
 };

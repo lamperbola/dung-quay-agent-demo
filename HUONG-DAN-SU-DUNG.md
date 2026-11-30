@@ -12,6 +12,8 @@ Sau khi khởi động máy chủ, mở [bản demo](http://127.0.0.1:8788/) tr�
 
 **Căn cứ thanh toán** tóm tắt nguồn của số tiền và kết quả đối chiếu QR. **Hoạt động của agent** hiển thị từng bước tra cứu và kiểm tra.
 
+Để thử riêng bước dùng Gemini, chọn **Quầy quen, QR tĩnh** và bật vị trí mô phỏng. Trong **Hoạt động của agent**, dòng **Tham khảo Gemini** cho biết quầy model đề xuất hoặc lý do cần hỏi thêm. Dòng **Đề xuất cục bộ** cho biết máy chủ đang chạy demo bằng bộ xếp hạng cục bộ. Khi bạn chọn quầy thủ công hoặc tra mã trên phiếu, agent dùng trực tiếp hồ sơ quầy và hóa đơn.
+
 ## Các kịch bản khác
 
 Chọn từng mục trong **Kịch bản demo** trên màn hình **Thanh toán**.

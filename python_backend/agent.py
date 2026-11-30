@@ -117,7 +117,7 @@ def find_invoice(state, code):
     return next((invoice for invoice in state["invoices"] if invoice["code"] == code), None)
 
 
-def resolve_intent(state, data, trace):
+def resolve_intent(state, data, trace, location_choice=None):
     code = normalize_order(data.get("order"))
     merchant = data.get("merchant")
     position = data.get("location")
@@ -164,10 +164,22 @@ def resolve_intent(state, data, trace):
 
     overlaps = len(ranked) > 1 and all(item[1] <= location.accuracy for item in ranked[:2])
     close_scores = len(ranked) > 1 and ranked[0][2] - ranked[1][2] < .10
-    if not ranked or overlaps or close_scores or ranked[0][1] > location.accuracy + 12:
+    if location_choice is None:
+        note(trace, "local_ranker", "Đề xuất cục bộ", "Máy chủ đang dùng mô hình xếp hạng cục bộ.")
+    else:
+        selected = SHOPS_BY_ID.get(location_choice)
+        if selected:
+            message = f"Gemini đề xuất {selected.name} từ khoảng cách và sai số mô phỏng."
+        elif location_choice == "ask":
+            message = "Gemini cần thêm căn cứ để xác định quầy."
+        else:
+            message = "Chưa lấy được đề xuất từ Gemini. Hãy dùng mã trên phiếu hoặc chọn quầy."
+        note(trace, "gemini", "Tham khảo Gemini", message)
+    disagrees = location_choice is not None and (not ranked or location_choice != ranked[0][0].id)
+    if not ranked or overlaps or close_scores or ranked[0][1] > location.accuracy + 12 or disagrees:
         prompt = (
             "Cả hai quầy cùng nằm trong vùng sai số. Nhập mã trên phiếu hoặc chọn đúng quầy."
-            if overlaps else "Vị trí chưa đủ rõ. Nhập mã đơn hoặc chọn quầy để tiếp tục."
+            if overlaps else "Nhập mã trên phiếu hoặc chọn quầy để xác định nơi thanh toán."
         )
         note(trace, "request_context", "Yêu cầu thêm căn cứ", prompt)
         return Intent(prompt=prompt, candidates=tuple(item[0] for item in ranked) or SHOPS)
@@ -200,9 +212,9 @@ def describe_intent(state, intent, data, trace):
     }
 
 
-def suggest(state, data):
+def suggest(state, data, location_choice=None):
     trace = []
-    intent = resolve_intent(state, data, trace)
+    intent = resolve_intent(state, data, trace, location_choice)
     state["draft"] = None
     return describe_intent(state, intent, data, trace)
 
@@ -250,9 +262,9 @@ def field(label, expected, observed, status=None):
     }
 
 
-def check_qr(state, data):
+def check_qr(state, data, location_choice=None):
     trace = []
-    intent = resolve_intent(state, data, trace)
+    intent = resolve_intent(state, data, trace, location_choice)
     context = describe_intent(state, intent, data, trace)
     state["draft"] = None
     shop, invoice = intent.shop, intent.invoice
