@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from .agent import (
-    SESSION_ID, RequestError, check_qr, clear_history, confirm, create_invoice, sample_qr, suggest,
+    SESSION_ID, RequestError, check_qr, clear_history, confirm, create_invoice, external_scan, sample_qr, suggest,
 )
 from .demo_data import bootstrap, fresh_session
 from .gemini import DEFAULT_MODEL, location_choice
@@ -125,7 +125,7 @@ class DemoHandler(BaseHTTPRequestHandler):
         action = POST_ROUTES.get(route)
         if action is None:
             raise RequestError("Không tìm thấy API này.", 404)
-        if action in (suggest, check_qr):
+        if action is suggest or (action is check_qr and not external_scan(data.get("qr"))):
             choice = location_choice(data, self.server.gemini_key, self.server.gemini_model)
             action = partial(action, location_choice=choice)
         return self.server.store.update(session_id, action, data), cookie

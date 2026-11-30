@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { demoPayload, handle, memoryStore, parseQr } from "../server/worker.mjs";
+
+const paymentFixtures = JSON.parse(
+  readFileSync(new URL("./fixtures/payment-qr.json", import.meta.url), "utf8"),
+);
 
 function client(store = memoryStore(), env = {}) {
   let cookie;
@@ -176,4 +181,35 @@ test("Uses Gemini distance evidence and asks for input on ambiguity, disagreemen
   const { preview } = await call("agent/check", { ...near, order });
   await call("agent/confirm", { confirmed: true, draft: preview.id });
   assert.equal(remote.mock.callCount(), count);
+});
+
+test("Parses real VietQR, EMVCo MPM, and MoMo QR payloads and compares invoice amounts", async () => {
+  const call = client();
+  await call("bootstrap");
+  for (const item of paymentFixtures) {
+    const result = await call("agent/check", { qr: { kind: "payload", payload: item.payload } });
+    assert.equal(result.status, "needs_review", item.name);
+    assert.equal(result.preview, undefined, item.name);
+    if (item.expected === null) {
+      assert.equal(result.paymentQr, undefined, item.name);
+    } else {
+      for (const [key, value] of Object.entries(item.expected)) {
+        assert.equal(result.paymentQr[key], value, `${item.name}: ${key}`);
+      }
+    }
+  }
+  const momoLink = await call("agent/check", {
+    order: "A-4901",
+    qr: { kind: "payload", payload: "https://nhantien.momo.vn/0900001234?amount=49000&note=Com" },
+  });
+  assert.equal(momoLink.paymentQr.host, "nhantien.momo.vn");
+  assert.equal(momoLink.paymentQr.recipient, "•••• 1234");
+  assert.equal(momoLink.fields[0].status, "match");
+
+  const momoMismatch = await call("agent/check", {
+    order: "B-3502",
+    qr: { kind: "payload", payload: "2|99|0900001234|Người nhận mẫu||0|0|49000||transfer_myqr" },
+  });
+  assert.equal(momoMismatch.status, "mismatch");
+  assert.equal(momoMismatch.fields[0].status, "mismatch");
 });

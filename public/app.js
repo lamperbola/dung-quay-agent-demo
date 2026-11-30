@@ -42,7 +42,7 @@ const root = document.querySelector("#app");
     page: "checkout", data: null, scenarioId: featuredScenario, mode: "sample", stage: 1,
     location: null, manual: "", order: "", orderInput: "", amount: "",
     locationAllowed: preference("location", true), historyAllowed: preference("history", true),
-    suggestion: null, sample: null, invoiceQrSample: "invoice", uploaded: null, result: null, receipt: null,
+    suggestion: null, sample: null, invoiceQrSample: "invoice", uploaded: null, pastedQr: "", result: null, receipt: null,
     lastDraft: null, receiptCount: 0, replayed: false, lastInvoice: null,
     trace: [], error: "", running: false,
   };
@@ -172,8 +172,11 @@ const root = document.querySelector("#app");
       const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
       const code = window.jsQR(pixels.data, pixels.width, pixels.height, { inversionAttempts: "attemptBoth" });
       if (!code) state.uploaded = { kind: "undecodable", name: "Chưa tìm thấy QR trong ảnh" };
-      else if (!code.data.startsWith("QDEMO1|")) state.uploaded = { kind: "unsupported", name: "Đã đọc mã ngoài định dạng demo" };
-      else state.uploaded = { kind: "payload", payload: code.data.slice(0, 129), name: "Đã đọc QR mô phỏng từ ảnh" };
+      else if (/^(?:00|2\|99\||https:\/\/(?:(?:test-)?payment|nhantien|me)\.momo\.vn\/|QDEMO1\|)/i.test(code.data)
+          && new TextEncoder().encode(code.data).length <= 2953) {
+        state.uploaded = { kind: "payload", payload: code.data,
+          name: code.data.startsWith("QDEMO1|") ? "Đã đọc QR mô phỏng từ ảnh" : "Đã đọc QR thanh toán từ ảnh" };
+      } else state.uploaded = { kind: "unsupported", name: "Định dạng QR chưa hỗ trợ" };
     } catch {
       state.uploaded = { kind: "undecodable", name: "Chưa đọc được ảnh QR" };
     } finally {
@@ -182,9 +185,11 @@ const root = document.querySelector("#app");
   }
 
   async function check() {
+    const pasted = state.pastedQr.trim();
     const qr = state.mode === "photo" ? state.uploaded
+      : state.mode === "text" ? (pasted ? { kind: "payload", payload: pasted } : null)
       : state.sample ? { kind: "payload", payload: state.sample.payload } : null;
-    if (!qr) throw new Error("Chọn mã mẫu hoặc tải ảnh QR để kiểm tra.");
+    if (!qr) throw new Error("Chọn mã mẫu, tải ảnh hoặc dán chuỗi QR để kiểm tra.");
     const amount = state.amount.trim() === "" ? null : Number(state.amount);
     state.result = await api("agent/check", { ...input(), amount, qr });
     state.trace = state.result.trace;
@@ -250,6 +255,10 @@ const root = document.querySelector("#app");
     const context = result ?? state.suggestion;
     const shop = context?.merchant;
     const invoice = context?.invoice;
+    if (result?.paymentQr) {
+      return '<section class="card evidence-card"><div class="card-title">' + icon("shield") +
+        '<h2>Căn cứ thanh toán</h2></div><p>Hồ sơ demo chưa liên kết với tài khoản nhận tiền thật của quầy.</p></section>';
+    }
     const tone = result?.status === "match" ? "good" : result?.status === "mismatch" ? "bad" : result ? "warn" : "";
     const mismatch = result?.fields?.filter((row) => row.status === "mismatch") ?? [];
     const qrStatus = {
@@ -305,7 +314,7 @@ const root = document.querySelector("#app");
   function qrBlock() {
     const uploaded = state.uploaded;
     const picture = state.mode === "sample" && state.sample ? qrImage(state.sample.payload) : null;
-    const modes = [["sample", "Mã mẫu"], ["photo", "Tải ảnh QR"]];
+    const modes = [["sample", "Mã mẫu"], ["photo", "Tải ảnh QR"], ["text", "Dán mã QR"]];
     return `<section class="qr-section" aria-label="Mã QR">
       <div class="qr-head">
         <h3>Mã QR</h3>
@@ -321,7 +330,11 @@ const root = document.querySelector("#app");
       ${state.mode === "photo" ? `<div class="file-zone">
         <label for="qr-photo">${uploaded ? escape(uploaded.name) : "Chọn ảnh chứa mã QR"}</label>
         <input id="qr-photo" type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" ${state.running ? "disabled" : ""}>
-        <p>Ảnh được đọc trên thiết bị của bạn.</p>
+        <p>Chọn ảnh VietQR, QR EMVCo của quầy, QR MoMo hoặc mã demo. Ảnh được đọc trên thiết bị. Bấm Kiểm tra QR để gửi nội dung mã tới máy chủ demo.</p>
+      </div>` : state.mode === "text" ? `<div class="file-zone">
+        <label for="qr-text">Chuỗi QR VietQR, EMVCo hoặc MoMo</label>
+        <input id="qr-text" type="text" maxlength="2953" spellcheck="false" autocomplete="off" value="${escape(state.pastedQr)}" placeholder="000201... hoặc 2|99|... hoặc https://nhantien.momo.vn/..." ${state.running ? "disabled" : ""}>
+        <p>Dán chuỗi giải mã từ VietQR ngân hàng, QR EMVCo, MoMo cá nhân (2|99|) hoặc liên kết MoMo để máy chủ phân tích và kiểm tra CRC.</p>
       </div>` : picture ? `<div class="qr-preview">
         <img src="${escape(picture)}" width="65" height="65" alt="Mã QR mô phỏng">
         <div><strong>${escape(state.sample.title)}</strong><p>${state.sample.kind === "registered" ? "Mã đã đăng ký của quầy" : "Mã mẫu để đối chiếu trước khi trả"}</p></div>
@@ -332,7 +345,7 @@ const root = document.querySelector("#app");
 
   function qrReady() {
     return !state.running && state.orderInput.trim().toUpperCase() === state.order
-      && Boolean(state.mode === "sample" ? state.sample : state.uploaded);
+      && Boolean(state.mode === "sample" ? state.sample : state.mode === "photo" ? state.uploaded : state.pastedQr.trim());
   }
 
   function sourceControls() {
@@ -398,6 +411,22 @@ const root = document.querySelector("#app");
     </div>`;
   }
 
+  function paymentQrDetails(qr) {
+    if (!qr) return "";
+    const services = { QRIBFTTA: "Chuyển vào tài khoản", QRIBFTTC: "Chuyển vào thẻ", QRPUSH: "Thanh toán tại quầy" };
+    const rows = [
+      ["Định dạng", qr.format], ["Loại mã", qr.initiation], ["Dịch vụ", services[qr.service]],
+      ["Ngân hàng", qr.bankName], ["BIN ngân hàng", qr.bankBin], ["Định danh người nhận", qr.recipient], ["Tên ghi trong mã", qr.merchantName],
+      ["Số tiền ghi trong mã", qr.currency === "704" && qr.amount !== undefined ? money(Number(qr.amount)) : qr.amount],
+      ["Tiền tệ (ISO 4217)", qr.currency === "704" ? "VND (704)" : qr.currency], ["Quốc gia", qr.country],
+      ["Thành phố", qr.city], ["Mã hóa đơn", qr.bill], ["Mã tham chiếu", qr.reference],
+      ["Nội dung", qr.purpose], ["Tên miền", qr.host], ["Kiểm tra CRC", qr.crc],
+    ];
+    return '<section class="review"><h3>Dữ liệu đọc từ QR</h3><dl>' +
+      rows.filter(([, value]) => value !== undefined).map(([label, value]) =>
+        '<dt>' + escape(label) + '</dt><dd>' + escape(value) + '</dd>').join("") + '</dl></section>';
+  }
+
   function preview(draft) {
     return `<div class="review">
       <h3>Bản xem trước</h3>
@@ -418,6 +447,7 @@ const root = document.querySelector("#app");
     return `<div class="step-body" id="result">
       <h2 tabindex="-1" id="result-heading">Kết quả kiểm tra QR</h2>
       ${statusBox(passed ? "good" : bad ? "bad" : "warn", label, result.message || result.prompt)}
+      ${paymentQrDetails(result.paymentQr)}
       ${comparison(result.fields)}
       ${passed ? preview(result.preview) : ""}
       <div class="actions">
@@ -579,6 +609,11 @@ const root = document.querySelector("#app");
     }
     if (event.target.id === "order-code") {
       state.orderInput = event.target.value;
+      const checkButton = root.querySelector('[data-action="check"]');
+      if (checkButton) checkButton.disabled = !qrReady();
+    }
+    if (event.target.id === "qr-text") {
+      state.pastedQr = event.target.value;
       const checkButton = root.querySelector('[data-action="check"]');
       if (checkButton) checkButton.disabled = !qrReady();
     }

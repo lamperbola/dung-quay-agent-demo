@@ -3,12 +3,14 @@
 from binascii import crc_hqx
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from math import exp, hypot
 import re
 from time import time_ns
 from uuid import uuid4
 
 from .demo_data import HISTORY, LOCATIONS_BY_ID, SHOPS, SHOPS_BY_ID, Shop, public_invoice
+from .payment_qr import REVIEW, read_payment_qr
 
 MAX_AMOUNT = 10_000_000
 DRAFT_TTL_MS = 5 * 60 * 1000
@@ -262,16 +264,51 @@ def field(label, expected, observed, status=None):
     }
 
 
+def external_scan(raw):
+    if not isinstance(raw, dict):
+        return False
+    payload = raw.get("payload")
+    if isinstance(payload, str):
+        return not payload.startswith("QDEMO1|")
+    return raw.get("kind") in ("unsupported", "undecodable")
+
+
+def inspect_external(state, data, raw):
+    trace, fields = [], []
+    result = {"status": "needs_review", "trace": trace, "fields": fields}
+    try:
+        if raw.get("kind") == "undecodable":
+            raise ValueError("Chưa đọc được QR trong ảnh. Hãy thử ảnh rõ hơn.")
+        if raw.get("kind") == "unsupported" and not raw.get("payload"):
+            raise ValueError("Chưa hỗ trợ định dạng QR này.")
+        info = read_payment_qr(raw.get("payload"))
+    except ValueError as error:
+        note(trace, "parse_qr", "Đọc QR", str(error))
+        return {**result, "message": str(error)}
+    note(trace, "parse_qr", "Đọc QR", info["format"])
+    result.update(paymentQr=info, message=REVIEW)
+    invoice = find_invoice(state, normalize_order(data.get("order"))) if "amount" in info else None
+    if invoice and info.get("amount") is not None:
+        matches = info.get("currency") == "704" and Decimal(info["amount"]) == Decimal(invoice["amount"])
+        fields.append(field("Số tiền", money(invoice["amount"]), info["amount"] + " (" + info["currency"] + ")",
+                            "match" if matches else "mismatch"))
+        if not matches:
+            result.update(status="mismatch", message="Số tiền hoặc tiền tệ trong QR khác hóa đơn mô phỏng đã chọn.")
+    return result
+
+
 def check_qr(state, data, location_choice=None):
+    raw = data.get("qr")
+    state["draft"] = None
+    if external_scan(raw):
+        return inspect_external(state, data, raw)
     trace = []
     intent = resolve_intent(state, data, trace, location_choice)
     context = describe_intent(state, intent, data, trace)
-    state["draft"] = None
     shop, invoice = intent.shop, intent.invoice
     if not shop:
         return context
 
-    raw = data.get("qr")
     if isinstance(raw, dict) and raw.get("kind") == "registered":
         raw = {"payload": demo_payload(shop.payee)}
     try:

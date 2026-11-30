@@ -10,7 +10,10 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from python_backend.app import DemoServer
+from python_backend.payment_qr import emv_crc16
 from python_backend.store import SessionStore
+
+FIXTURES = Path(__file__).resolve().parents[2] / "test" / "fixtures" / "payment-qr.json"
 
 
 class PythonApiTest(TestCase):
@@ -193,3 +196,58 @@ class PythonApiTest(TestCase):
             draft = self.check(location="near-com")["preview"]
             self.call("agent/confirm", {"confirmed": True, "draft": draft["id"]})
             self.assertEqual(conn.request.call_count, calls)
+
+    def test_parses_real_vietqr_emvco_and_momo_payloads(self):
+        cases = json.loads(FIXTURES.read_text(encoding="utf-8"))
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                result = self.call("agent/check", {"qr": {"kind": "payload", "payload": case["payload"]}})
+                self.assertEqual(result["status"], "needs_review")
+                self.assertNotIn("preview", result)
+                if case["expected"] is None:
+                    self.assertNotIn("paymentQr", result)
+                else:
+                    for key, value in case["expected"].items():
+                        self.assertEqual(result["paymentQr"].get(key), value)
+
+    def test_compares_external_qr_amount_with_invoice_and_handles_momo_links_and_utf8_tlv(self):
+        # VietQR with MoMo BIN 971025 and amount 49000 matching invoice A-4901
+        momo_sub = "000697102501100900001234"
+        tag38 = f"0010A00000072701{len(momo_sub):02d}{momo_sub}0208QRIBFTTA"
+        prefix = f"00020101021238{len(tag38):02d}{tag38}53037045405490005802VN6304"
+        momo_vietqr = prefix + emv_crc16(prefix)
+
+        matched = self.call("agent/check", {"order": "A-4901", "qr": {"kind": "payload", "payload": momo_vietqr}})
+        self.assertEqual(matched["status"], "needs_review")
+        self.assertEqual(matched["paymentQr"]["bankName"], "MoMo")
+        self.assertEqual(matched["fields"][0]["status"], "match")
+
+        mismatch = self.call("agent/check", {"order": "B-3502", "qr": {"kind": "payload", "payload": momo_vietqr}})
+        self.assertEqual(mismatch["status"], "mismatch")
+        self.assertEqual(mismatch["fields"][0]["status"], "mismatch")
+
+        # nhantien.momo.vn link with amount and note
+        link_result = self.call("agent/check", {
+            "order": "A-4901",
+            "qr": {"kind": "payload", "payload": "https://nhantien.momo.vn/0900001234?amount=49000&note=Com"},
+        })
+        self.assertEqual(link_result["paymentQr"]["host"], "nhantien.momo.vn")
+        self.assertEqual(link_result["paymentQr"]["recipient"], "•••• 1234")
+        self.assertEqual(link_result["paymentQr"]["purpose"], "Com")
+        self.assertEqual(link_result["fields"][0]["status"], "match")
+
+        # UTF-8 byte-length TLV fallback for non-ASCII Vietnamese merchant name ("Quán Cơm" = 10 UTF-8 bytes)
+        name_bytes = "Quán Cơm".encode("utf-8")
+        tag26 = "0007momo.vn0104TEST"
+        utf8_prefix = f"00020126{len(tag26):02d}{tag26}53037045802VN59{len(name_bytes):02d}Quán Cơm6304"
+        utf8_qr = utf8_prefix + emv_crc16(utf8_prefix)
+        utf8_result = self.call("agent/check", {"qr": {"kind": "payload", "payload": utf8_qr}})
+        self.assertEqual(utf8_result["paymentQr"]["merchantName"], "Quán Cơm")
+        self.assertEqual(utf8_result["paymentQr"]["crc"], "Khớp")
+
+        # External QR check skips Gemini even when location is set and key is present
+        with patch.object(self.server, "gemini_key", "test-key"), patch(
+            "python_backend.gemini.HTTPSConnection"
+        ) as connect:
+            self.call("agent/check", {"location": "near-com", "qr": {"kind": "payload", "payload": momo_vietqr}})
+            self.assertEqual(connect.call_count, 0)

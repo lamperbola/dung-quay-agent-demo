@@ -1,0 +1,105 @@
+[
+  {
+    "name": "NAPAS dynamic account",
+    "payload": "00020101021238570010A00000072701270006970403011300110123456780208QRIBFTTA530370454061800005802VN62340107NPS68690819thanh toan don hang63042E2E",
+    "expected": {
+      "format": "VietQR / NAPAS",
+      "bankBin": "970403",
+      "recipient": "•••• 5678",
+      "service": "QRIBFTTA",
+      "amount": "180000",
+      "bill": "NPS6869",
+      "purpose": "thanh toan don hang"
+    }
+  },
+  {
+    "name": "NAPAS static card",
+    "payload": "00020101021138600010A00000072701300006970403011697040311012345670208QRIBFTTC53037045802VN63044F52",
+    "expected": {
+      "format": "VietQR / NAPAS",
+      "recipient": "•••• 4567",
+      "service": "QRIBFTTC",
+      "initiation": "Tĩnh"
+    }
+  },
+  {
+    "name": "NAPAS merchant",
+    "payload": "00020101021138580010A00000072701300006970403011621129950446040250206QRPUSH5204581253037045802VN5910PHUONG CAC6005HANOI62110307NPS686963043820",
+    "expected": {
+      "format": "VietQR / NAPAS",
+      "service": "QRPUSH",
+      "merchantName": "PHUONG CAC",
+      "city": "HANOI"
+    }
+  },
+  {
+    "name": "EMV Unicode and decimal",
+    "payload": "00020126240012example.test0104TEST520458125303840540398.5802US5909TEST CAFE6003NYC64180002vi0108Cà phê 🍵6304ABD2",
+    "expected": {
+      "format": "EMVCo MPM",
+      "amount": "98.",
+      "currency": "840",
+      "crc": "Khớp"
+    }
+  },
+  {
+    "name": "MoMo legacy",
+    "payload": "2|99|0900001234|Người nhận mẫu||0|0|49000||transfer_myqr",
+    "expected": {
+      "format": "MoMo cá nhân (2|99)",
+      "recipient": "•••• 1234",
+      "amount": "49000"
+    }
+  },
+  {
+    "name": "MoMo legacy without amount",
+    "payload": "2|99|0900001234|Test|test@example.invalid|0|0|0",
+    "expected": {
+      "format": "MoMo cá nhân (2|99)",
+      "recipient": "•••• 1234"
+    }
+  },
+  {
+    "name": "MoMo opaque link",
+    "payload": "https://payment.momo.vn/gw_payment/s/example?amount=1",
+    "expected": {
+      "format": "Liên kết thanh toán MoMo",
+      "host": "payment.momo.vn"
+    }
+  },
+  {
+    "name": "CRC changed",
+    "payload": "00020101021238570010A00000072701270006970403011300110123456780208QRIBFTTA530370454061800005802VN62340107NPS68690819thanh toan don hang63042E2F",
+    "expected": null
+  },
+  {
+    "name": "duplicate tag",
+    "payload": "00020126240012example.test0104TEST520458125303840540398.5802US5909TEST CAFE6003NYC64180002vi0108Cà phê 🍵53037046304105C",
+    "expected": null
+  },
+  {
+    "name": "duplicate nested tag",
+    "payload": "00020126240012example.test0104TEST520458125303840540398.5802US5909TEST CAFE6003NYC64180002vi0108Cà phê 🍵62100101A0101B6304CDA9",
+    "expected": null
+  },
+  {
+    "name": "truncated nested TLV",
+    "payload": "00020126240012example.test0104TEST520458125303840540398.5802US5909TEST CAFE6003NYC64180002vi0108Cà phê 🍵62070899bad6304D7A8",
+    "expected": null
+  },
+  {
+    "name": "checksum not last",
+    "payload": "00020101021138600010A00000072701300006970403011697040311012345670208QRIBFTTC53037045802VN63044F528001A",
+    "expected": null
+  },
+  {
+    "name": "lookalike MoMo host",
+    "payload": "https://payment.momo.vn.example.org/gw_payment/s/example",
+    "expected": null
+  },
+  {
+    "name": "malformed wallet",
+    "payload": "2|99|x|Test||0|0|10000||transfer_myqr",
+    "expected": null
+  }
+]

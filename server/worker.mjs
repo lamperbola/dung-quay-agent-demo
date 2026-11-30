@@ -259,8 +259,8 @@ function suggestion(state, intent, input, trace) {
 
 function crc16(text) {
   let crc = 0xffff;
-  for (const char of text) {
-    crc ^= char.charCodeAt(0) << 8;
+  for (const byte of new TextEncoder().encode(text)) {
+    crc ^= byte << 8;
     for (let bit = 0; bit < 8; bit += 1) {
       const top = crc & 0x8000;
       crc = (crc << 1) & 0xffff;
@@ -275,9 +275,140 @@ export function demoPayload({ payee, amount = 0, order = "-" }) {
   return content + "|" + crc16(content);
 }
 
+const invalidPaymentQr = "Cấu trúc QR thanh toán chưa hợp lệ.";
+
+const bankBins = {
+  "970403": "Sacombank",
+  "970405": "Agribank",
+  "970407": "Techcombank",
+  "970415": "VietinBank",
+  "970416": "ACB",
+  "970418": "BIDV",
+  "970422": "MBBank",
+  "970423": "TPBank",
+  "970424": "Shinhan Bank",
+  "970426": "MSB",
+  "970428": "Nam A Bank",
+  "970431": "Eximbank",
+  "970432": "VPBank",
+  "970436": "Vietcombank",
+  "970437": "HDBank",
+  "970441": "VIB",
+  "970443": "SHB",
+  "970448": "OCB",
+  "970449": "LPBank",
+  "970454": "BVBank",
+  "971025": "MoMo",
+};
+
+function readTlv(text) {
+  // EMV lengths count Unicode characters. CRC uses their UTF-8 bytes.
+  const chars = Array.from(text);
+  const fields = new Map();
+  let offset = 0;
+  while (offset < chars.length) {
+    const header = chars.slice(offset, offset + 4).join("");
+    if (!/^[0-9]{4}$/.test(header)) throw new Error(invalidPaymentQr);
+    const tag = header.slice(0, 2);
+    const size = Number(header.slice(2));
+    offset += 4;
+    if (!size || offset + size > chars.length || fields.has(tag)) throw new Error(invalidPaymentQr);
+    fields.set(tag, chars.slice(offset, offset + size).join(""));
+    offset += size;
+  }
+  return fields;
+}
+
+function readEmv(text) {
+  const fields = readTlv(text);
+  if (!text.startsWith("000201") || [...fields.keys()].at(-1) !== "63"
+      || !/^[0-9A-F]{4}$/.test(fields.get("63"))) throw new Error(invalidPaymentQr);
+  if (crc16(text.slice(0, -4)) !== text.slice(-4)) {
+    throw new Error("CRC của QR không khớp. Hãy kiểm tra lại ảnh hoặc mã tại quầy.");
+  }
+  const rails = [...fields.keys()].filter((tag) => tag >= "02" && tag <= "51");
+  const currency = fields.get("53"), country = fields.get("58"), amount = fields.get("54");
+  if (!rails.length || !/^[0-9]{3}$/.test(currency ?? "") || !/^[A-Z]{2}$/.test(country ?? "")
+      || ![undefined, "11", "12"].includes(fields.get("01"))
+      || (amount !== undefined && (amount.length > 13 || !/^[0-9]+(?:\.[0-9]*)?$/.test(amount) || !/[1-9]/.test(amount)))) {
+    throw new Error(invalidPaymentQr);
+  }
+  const extra = readTlv(fields.get("62") ?? "");
+  const alternate = readTlv(fields.get("64") ?? "");
+  const info = {
+    format: "EMVCo MPM", crc: "Khớp", country, currency, amount,
+    merchantName: fields.get("59") ?? alternate.get("01"), city: fields.get("60") ?? alternate.get("02"),
+    bill: extra.get("01"), reference: extra.get("05"), purpose: extra.get("08"),
+    initiation: { "11": "Tĩnh", "12": "Động" }[fields.get("01")],
+  };
+  for (const tag of rails) {
+    if (tag < "26") continue;
+    const network = readTlv(fields.get(tag));
+    if (!network.get("00")) throw new Error(invalidPaymentQr);
+    if (tag !== "38" || network.get("00") !== "A000000727") continue;
+    const recipient = readTlv(network.get("01") ?? "");
+    const bank = recipient.get("00"), account = recipient.get("01");
+    const service = network.get("02") ?? "QRPUSH";
+    if (!/^[0-9]{6}$/.test(bank ?? "") || !account || Array.from(account).length > 19) throw new Error(invalidPaymentQr);
+    if (!["QRIBFTTA", "QRIBFTTC", "QRPUSH"].includes(service)) throw new Error("Chưa hỗ trợ dịch vụ NAPAS ghi trong QR.");
+    const chars = Array.from(account);
+    Object.assign(info, { format: "VietQR / NAPAS", bankBin: bank, service,
+      recipient: chars.length > 4 ? "•••• " + chars.slice(-4).join("") : "••••" });
+    if (bankBins[bank]) info.bankName = bankBins[bank];
+  }
+  return info;
+}
+
+function readPaymentQr(text) {
+  if (typeof text !== "string" || !text || new TextEncoder().encode(text).length > 2953
+      || /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(text)) throw new Error(invalidPaymentQr);
+  if (text.startsWith("00")) return readEmv(text);
+  if (text.startsWith("2|99|")) {
+    const parts = text.split("|");
+    if (![8, 10].includes(parts.length) || (parts.length === 10 && parts[9] !== "transfer_myqr")
+        || !/^(?:0[0-9]{9}|\+?84[0-9]{9})$/.test(parts[2]) || parts[5] !== "0" || parts[6] !== "0"
+        || !/^[0-9]{0,13}$/.test(parts[7])) throw new Error("Cấu trúc QR nhận tiền cá nhân MoMo chưa được hỗ trợ.");
+    const info = { format: "MoMo cá nhân (2|99)", recipient: "•••• " + parts[2].slice(-4), currency: "704" };
+    if (parts[3]) info.merchantName = parts[3];
+    if (Number(parts[7]) > 0) info.amount = parts[7];
+    if (parts.length === 10 && parts[8]) info.purpose = parts[8];
+    return info;
+  }
+  if (/^https:\/\/(?:(?:test-)?payment|nhantien|me)\.momo\.vn\/[^/\\\s]/i.test(text) && !/[\\\s]/.test(text)) {
+    const parsed = new URL(text);
+    const info = { format: "Liên kết thanh toán MoMo", host: parsed.hostname };
+    if (parsed.hostname === "nhantien.momo.vn" || parsed.hostname === "me.momo.vn") {
+      const segment = parsed.pathname.replace(/^\/+/, "").split("/")[0];
+      if (segment) info.recipient = Array.from(segment).length > 4 ? "•••• " + Array.from(segment).slice(-4).join("") : "••••";
+      const rawAmount = parsed.searchParams.get("amount") ?? parsed.searchParams.get("a");
+      if (rawAmount && /^[1-9][0-9]{0,12}$/.test(rawAmount)) {
+        info.amount = rawAmount;
+        info.currency = "704";
+      }
+      const rawNote = parsed.searchParams.get("note") ?? parsed.searchParams.get("message");
+      if (rawNote) info.purpose = rawNote;
+    }
+    return info;
+  }
+  throw new Error("Chưa hỗ trợ định dạng QR này.");
+}
+
+function externalScan(qr) {
+  if (typeof qr?.payload === "string") return !qr.payload.startsWith("QDEMO1|");
+  return qr?.kind === "unsupported" || qr?.kind === "undecodable";
+}
+
 export function parseQr(input) {
   if (input?.kind === "undecodable") return { problem: "Chưa đọc được QR trong ảnh. Hãy chụp lại hoặc dùng ảnh rõ hơn." };
   const payload = input?.payload;
+  if (externalScan(input)) {
+    if (input.kind === "unsupported" && !payload) return { problem: "Chưa hỗ trợ định dạng QR này." };
+    try {
+      return { kind: "EXTERNAL", paymentQr: readPaymentQr(payload) };
+    } catch (error) {
+      return { problem: error.message };
+    }
+  }
   if (typeof payload !== "string" || !payload.startsWith("QDEMO1|")) {
     return { problem: "QR nằm ngoài định dạng thanh toán mô phỏng. Hãy kiểm tra lại mã tại quầy." };
   }
@@ -302,6 +433,25 @@ function field(label, expected, observed, status) {
 
 function checkQr(state, input, now, locationChoice) {
   const trace = [];
+  if (externalScan(input.qr)) {
+    const { paymentQr, problem } = parseQr(input.qr);
+    addTrace(trace, "parse_qr", "Đọc QR", problem ?? paymentQr.format);
+    const result = { status: "needs_review", fields: [], trace, paymentQr,
+      message: problem ?? "Đã đọc dữ liệu trong QR. Hãy đối chiếu người nhận trong ứng dụng ngân hàng hoặc MoMo." };
+    if (paymentQr?.amount !== undefined) {
+      const code = normalizeOrder(input.order);
+      const invoice = state.invoices.find((item) => item.code === code);
+      if (invoice) {
+        const matches = paymentQr.currency === "704" && Number(paymentQr.amount) === invoice.amount;
+        result.fields.push(field("Số tiền", money(invoice.amount), paymentQr.amount + " (" + paymentQr.currency + ")", matches ? "match" : "mismatch"));
+        if (!matches) {
+          result.status = "mismatch";
+          result.message = "Số tiền hoặc tiền tệ trong QR khác hóa đơn mô phỏng đã chọn.";
+        }
+      }
+    }
+    return result;
+  }
   const intent = resolveIntent(state, input, trace, locationChoice);
   const context = suggestion(state, intent, input, trace);
   if (!intent.shop) return context;
@@ -566,7 +716,7 @@ export async function handle(request, store, assets, env = {}) {
     if (origin && origin !== url.origin && request.headers.get("sec-fetch-site") !== "same-origin") throw new RequestError("Yêu cầu cần đến từ trang demo.", 403);
     const input = await bodyJson(request);
     if (route === "/api/session/new") return json(sessionOverview(freshSession()), 200, cookie);
-    const locationChoice = route === "/api/agent/suggest" || route === "/api/agent/check"
+    const locationChoice = route === "/api/agent/suggest" || (route === "/api/agent/check" && !externalScan(input.qr))
       ? await geminiLocationChoice(input, env) : null;
     const now = Date.now();
 
