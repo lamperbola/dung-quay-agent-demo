@@ -19,6 +19,8 @@ const root = document.querySelector("#app");
   };
   const icon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${paths[name]}</svg>`;
   const pages = { checkout: { name: "Thanh toán", icon: "wallet" }, cashier: { name: "Thu ngân", icon: "counter" }, ledger: { name: "Sổ giao dịch", icon: "receipt" } };
+  const featuredScenario = "overlap";
+  const invoiceQrSamples = [["invoice", "QR hóa đơn"], ["wrong-payee", "QR lệch người nhận (mẫu)"]];
 
   function preference(name, fallback) {
     try {
@@ -37,16 +39,26 @@ const root = document.querySelector("#app");
   }
 
   const state = {
-    page: "checkout", data: null, scenarioId: "familiar", mode: "sample", stage: 1,
+    page: "checkout", data: null, scenarioId: featuredScenario, mode: "sample", stage: 1,
     location: null, manual: "", order: "", orderInput: "", amount: "",
     locationAllowed: preference("location", true), historyAllowed: preference("history", true),
-    suggestion: null, sample: null, uploaded: null, result: null, receipt: null,
+    suggestion: null, sample: null, invoiceQrSample: "invoice", uploaded: null, result: null, receipt: null,
     lastDraft: null, receiptCount: 0, replayed: false, lastInvoice: null,
     trace: [], error: "", running: false,
   };
 
   function scenario() {
     return state.data.scenarios.find((item) => item.id === state.scenarioId);
+  }
+
+  function exampleInvoice() {
+    const code = state.scenarioId === featuredScenario && scenario()?.expectedOrder;
+    return state.data.invoices.find((invoice) => invoice.code === code);
+  }
+
+  function canCompareInvoiceSamples() {
+    const example = exampleInvoice();
+    return Boolean(example && state.suggestion?.invoice?.code === example.code);
   }
 
   async function api(path, payload) {
@@ -84,9 +96,9 @@ const root = document.querySelector("#app");
     state.sample = null;
     if (state.suggestion?.status !== "identified") return;
     const { merchant, invoice } = state.suggestion;
-    let kind = state.scenarioId ? scenario().sample : "invoice";
+    let kind = canCompareInvoiceSamples() ? state.invoiceQrSample : (scenario()?.sample ?? "invoice");
     if (!invoice && ["invoice", "wrong-payee", "wrong-amount"].includes(kind)) kind = "registered";
-    state.sample = await sampleRequest(kind, merchant.id, invoice?.code);
+    state.sample = { ...await sampleRequest(kind, merchant.id, invoice?.code), kind };
   }
 
   function editPayment() {
@@ -112,6 +124,7 @@ const root = document.querySelector("#app");
     state.scenarioId = id;
     state.location = choice.location;
     state.mode = "sample";
+    state.invoiceQrSample = "invoice";
     state.manual = "";
     state.order = choice.order || "";
     state.orderInput = state.order;
@@ -129,6 +142,7 @@ const root = document.querySelector("#app");
     state.order = invoice.code;
     state.orderInput = invoice.code;
     state.mode = "sample";
+    state.invoiceQrSample = "invoice";
     state.uploaded = null;
     await suggest();
   }
@@ -197,7 +211,7 @@ const root = document.querySelector("#app");
   }
 
   function hero(title, subtitle, showScenario = false) {
-    return `<section class="hero${showScenario ? "" : " solo"}">
+    return `<section class="hero${showScenario ? " checkout-hero" : " solo"}">
       <div><h1>${title}</h1><p>${subtitle}</p></div>
       ${showScenario ? `<div class="scenario-control">
         <label for="scenario">Kịch bản demo</label>
@@ -205,14 +219,14 @@ const root = document.querySelector("#app");
           ${state.scenarioId ? "" : '<option value="" selected>Hóa đơn từ thu ngân</option>'}
           ${state.data.scenarios.map((item) => `<option value="${item.id}" ${item.id === state.scenarioId ? "selected" : ""}>${escape(item.name)}</option>`).join("")}
         </select>
-        ${scenario() ? `<p>${escape(scenario().guide)}</p>` : ""}
+        ${scenario() && state.scenarioId !== featuredScenario ? `<p>${escape(scenario().guide)}</p>` : ""}
       </div>` : ""}
     </section>`;
   }
 
   function steps() {
     return `<ol class="steps" aria-label="Tiến độ thanh toán">
-      ${["Chọn quầy và số tiền", "Kiểm tra QR", "Xác nhận"].map((name, index) => {
+      ${["Tìm đúng quầy", "Đối chiếu QR", "Xác nhận"].map((name, index) => {
         const step = index + 1;
         const active = state.stage === step;
         return `<li class="${active ? "active" : state.stage > step ? "done" : ""}" ${active ? 'aria-current="step"' : ""}>
@@ -223,21 +237,68 @@ const root = document.querySelector("#app");
   }
 
   function activity() {
-    return `<aside class="card activity" aria-labelledby="trace-title">
+    return `<section class="card activity" aria-labelledby="trace-title">
       <div class="card-title">${icon("spark")} <h2 id="trace-title">Hoạt động của agent</h2></div>
-      <p class="subtext">Các bước API đã thực hiện trong lần kiểm tra này.</p>
       ${state.trace.length ? `<ol class="timeline" aria-live="polite">
         ${state.trace.map((item) => `<li><strong>${escape(item.title)}</strong><p>${escape(item.message)}</p></li>`).join("")}
       </ol>` : '<p class="empty" aria-live="polite">Đang tìm dữ liệu của quầy…</p>'}
-    </aside>`;
+    </section>`;
   }
 
-  function shopCard(shop, action = "", tag = "") {
-    return `<div class="shop">
-      <div class="avatar ${escape(shop.tone)}" aria-hidden="true">${escape(shop.initials)}</div>
-      <div><strong>${escape(shop.name)}</strong><p>${escape(shop.counter)} · ${escape(shop.category)}</p></div>
-      ${action ? `<button class="btn compact" type="button" data-action="choose-merchant" data-value="${escape(shop.id)}">Chọn</button>` : ""}
-      ${tag ? `<span class="tag">${escape(tag)}</span>` : ""}
+  function paymentEvidence() {
+    const result = state.result;
+    const context = result ?? state.suggestion;
+    const shop = context?.merchant;
+    const invoice = context?.invoice;
+    const tone = result?.status === "match" ? "good" : result?.status === "mismatch" ? "bad" : result ? "warn" : "";
+    const mismatch = result?.fields?.filter((row) => row.status === "mismatch") ?? [];
+    const qrStatus = {
+      good: invoice ? "Khớp hồ sơ quầy và hóa đơn" : "Khớp người nhận với hồ sơ quầy",
+      bad: "Lệch " + mismatch.map((row) => row.label.toLowerCase()).join(", "),
+      warn: "Cần xác minh thêm",
+    }[tone] ?? (shop ? "Chờ đối chiếu mã QR" : "Chờ xác định quầy");
+    return `<section class="card evidence-card" aria-labelledby="evidence-title">
+      <div class="card-title">${icon("shield")} <h2 id="evidence-title">Căn cứ thanh toán</h2></div>
+      <div class="evidence-row">
+        <span class="evidence-icon" aria-hidden="true">${icon("pin")}</span>
+        <div><h3>Quầy và số tiền</h3>
+          <strong>${escape(shop?.name ?? "Chờ thông tin từ khách")}</strong>
+          <p>${invoice ? `Hóa đơn ${escape(invoice.code)} · ${money(invoice.amount)}`
+            : shop ? (context.amounts.length ? "Chọn mức từng trả hoặc nhập số tiền." : "Nhập số tiền của lần mua này.")
+            : "Dùng mã trên phiếu hoặc chọn đúng quầy."}</p>
+        </div>
+      </div>
+      <div class="evidence-row ${tone}">
+        <span class="evidence-icon" aria-hidden="true">${icon(tone === "bad" || tone === "warn" ? "alert" : "qr")}</span>
+        <div><h3>Kiểm tra QR</h3>
+          <strong>${escape(qrStatus)}</strong>
+          ${!result ? "<p>So người nhận với hồ sơ quầy và số tiền khi có hóa đơn.</p>" : ""}
+        </div>
+      </div>
+    </section>`;
+  }
+
+  function shopCard(shop, { pick = false, tag, amount } = {}) {
+    return `<div class="shop${amount ? " shop-with-price" : ""}">
+      <div class="shop-identity">
+        <div class="avatar ${escape(shop.tone)}" aria-hidden="true">${escape(shop.initials)}</div>
+        <div><strong>${escape(shop.name)}</strong><p>${escape(shop.counter)} · ${escape(shop.category)}</p></div>
+      </div>
+      <div class="shop-actions">
+        ${amount ? `<span class="shop-price">${money(amount)}</span>` : ""}
+        ${tag ? `<span class="tag">${escape(tag)}</span><button class="btn link compact" type="button" data-action="pick-manual">Đổi quầy</button>` : ""}
+        ${pick ? `<button class="btn compact" type="button" data-action="choose-merchant" data-value="${escape(shop.id)}" aria-label="Chọn ${escape(shop.name)}">Chọn</button>` : ""}
+      </div>
+    </div>`;
+  }
+
+  function cashierSlip(invoice) {
+    const open = invoice.status === "open";
+    return `<div class="demo-slip">
+      <div class="slip-details">${icon("receipt")}
+        <div><span>${open ? "Phiếu thu ngân mẫu" : "Phiếu mẫu đã xác nhận"}</span><strong>${escape(invoice.code)}</strong></div>
+      </div>
+      <button class="btn primary compact" type="button" data-action="${open ? "use-example-order" : "new-session"}" ${state.running ? "disabled" : ""}>${open ? "Tra mã trên phiếu" : "Phiên demo mới"}</button>
     </div>`;
   }
 
@@ -252,13 +313,18 @@ const root = document.querySelector("#app");
           ${modes.map(([mode, label]) => `<button type="button" class="btn compact${state.mode === mode ? " is-active" : ""}" aria-pressed="${state.mode === mode}" data-action="qr-mode" data-value="${mode}">${label}</button>`).join("")}
         </div>
       </div>
+      ${state.mode === "sample" && canCompareInvoiceSamples() ? `<label class="control sample-choice" for="invoice-qr-sample">QR mẫu trên cùng hóa đơn
+        <select id="invoice-qr-sample" ${state.running ? "disabled" : ""}>
+          ${invoiceQrSamples.map(([kind, label]) => `<option value="${kind}" ${state.invoiceQrSample === kind ? "selected" : ""}>${label}</option>`).join("")}
+        </select>
+      </label>` : ""}
       ${state.mode === "photo" ? `<div class="file-zone">
         <label for="qr-photo">${uploaded ? escape(uploaded.name) : "Chọn ảnh chứa mã QR"}</label>
         <input id="qr-photo" type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" ${state.running ? "disabled" : ""}>
         <p>Ảnh được đọc trên thiết bị của bạn.</p>
       </div>` : picture ? `<div class="qr-preview">
         <img src="${escape(picture)}" width="65" height="65" alt="Mã QR mô phỏng">
-        <div><strong>${escape(state.sample.title)}</strong><p>QR mẫu cho kịch bản đang chọn</p></div>
+        <div><strong>${escape(state.sample.title)}</strong><p>${state.sample.kind === "registered" ? "Mã đã đăng ký của quầy" : "Mã mẫu để đối chiếu trước khi trả"}</p></div>
         <a class="btn compact" href="${escape(picture)}" download="qr-dung-quay-demo.gif" aria-label="Tải ảnh QR mẫu">${icon("download")} Tải ảnh</a>
       </div>` : '<p class="muted">Chọn quầy hoặc tra mã đơn để mở QR mẫu.</p>'}
     </section>`;
@@ -272,11 +338,14 @@ const root = document.querySelector("#app");
   function sourceControls() {
     const suggestion = state.suggestion;
     const ready = suggestion?.status === "identified";
-    const nearby = state.data.locations.find((item) => item.id === state.location);
     const selectLocation = state.locationAllowed ? state.location ?? "" : "";
+    const example = exampleInvoice();
+    const sameArea = example && selectLocation === scenario()?.location && suggestion?.candidates?.length === 2 && !state.order;
+    const priceFor = (shop) => sameArea && state.data.invoices.some((invoice) => invoice.shop === shop.id && invoice.amount === example.amount)
+      ? example.amount : null;
     const canCheck = qrReady();
     return `<div class="step-body">
-      <h2>Chọn nguồn thanh toán</h2>
+      <h2>Gợi ý thanh toán</h2>
       <div class="controls">
         <div class="control"><label for="location">${icon("pin")} Vị trí mô phỏng</label>
           <select id="location" ${state.running ? "disabled" : ""}>
@@ -292,12 +361,13 @@ const root = document.querySelector("#app");
           </div>
         </form>
       </div>
-      ${ready ? shopCard(suggestion.merchant, "", ({ ranked: "Agent đề xuất", manual: "Khách chọn", invoice: "Theo hóa đơn" })[suggestion.source])
-        : suggestion ? `<section class="context-alert">
-          <h3>Cần xác định quầy</h3><p>${escape(suggestion.prompt)}</p>
-          ${suggestion.candidates.map((shop) => shopCard(shop, "choose")).join("")}
+      ${ready ? shopCard(suggestion.merchant, { tag: ({ ranked: "Agent đề xuất", manual: "Khách chọn", invoice: "Theo hóa đơn" })[suggestion.source] })
+        : suggestion ? `<section class="context-alert${sameArea ? " overlap-case" : ""}">
+          <div class="context-title">${icon("pin")}<h3>${sameArea ? "Hai quầy trong cùng vùng sai số" : "Cần xác định quầy"}</h3></div>
+          <p>${sameArea ? "Tra mã trên phiếu hoặc chọn quầy bạn đang mua." : escape(suggestion.prompt)}</p>
+          <div class="candidate-grid">${suggestion.candidates.map((shop) => shopCard(shop, { pick: true, amount: priceFor(shop) })).join("")}</div>
         </section>` : '<p class="muted">Đang tra cứu quầy…</p>'}
-      ${ready ? '<div><button class="btn link compact" type="button" data-action="pick-manual">Đổi quầy</button></div>' : ""}
+      ${sameArea ? cashierSlip(example) : ""}
       ${ready && suggestion.invoice ? `<div class="invoice-amount"><div><span>Số tiền cần trả</span><br><strong>${money(suggestion.invoice.amount)}</strong></div><span>Hóa đơn ${escape(suggestion.invoice.code)}</span></div>`
         : ready ? `<div class="choices">
           ${suggestion.amounts.length ? '<p class="field-label">Mức từng trả tại quầy</p>' : ""}
@@ -320,7 +390,7 @@ const root = document.querySelector("#app");
   function comparison(fields) {
     if (!fields?.length) return "";
     return `<div class="compare" role="table" aria-label="Đối chiếu QR">
-      <div class="compare-row compare-head" role="row"><span role="columnheader">Thông tin</span><span role="columnheader">Căn cứ dự kiến</span><span role="columnheader">Đọc từ QR</span></div>
+      <div class="compare-row compare-head" role="row"><span role="columnheader">Thông tin</span><span role="columnheader">Hồ sơ quầy / hóa đơn</span><span role="columnheader">Đọc từ QR</span></div>
       ${fields.map((row) => `<div class="compare-row" role="row">
         <strong role="rowheader">${escape(row.label)}</strong>
         <span role="cell">${escape(row.expected)}</span><span role="cell"${row.status === "mismatch" ? ' class="wrong"' : ""}>${escape(row.observed)}</span>
@@ -377,8 +447,15 @@ const root = document.querySelector("#app");
   }
 
   function checkout() {
-    return hero("Thanh toán đúng quầy", "Gợi ý quầy và số tiền, đối chiếu QR rồi xem lại trước khi duyệt.", true) +
-      `<div class="columns"><section class="card" aria-label="Luồng thanh toán">${steps()}${state.stage === 3 ? receiptPanel() : state.stage === 2 ? resultPanel() : sourceControls()}</section>${activity()}</div>`;
+    const example = exampleInvoice();
+    const subtitle = example
+      ? `Hai quầy gần nhau, cùng giá <strong>${money(example.amount)}</strong>. Dùng mã trên phiếu để tìm đúng quầy và đối chiếu QR trước khi trả.`
+      : "Agent gợi ý quầy và số tiền theo vị trí, lịch sử hoặc hóa đơn rồi đối chiếu QR trước khi trả.";
+    const activeStep = state.stage === 3 ? receiptPanel() : state.stage === 2 ? resultPanel() : sourceControls();
+    return hero("Thanh toán đúng quầy", subtitle, true) +
+      `<div class="columns"><section class="card checkout-card" aria-label="Luồng thanh toán">${steps()}${activeStep}</section>
+        <aside class="evidence-stack" aria-label="Căn cứ và hoạt động của agent">${paymentEvidence()}${activity()}</aside>
+      </div>`;
   }
 
   function cashier() {
@@ -510,6 +587,12 @@ const root = document.querySelector("#app");
   root.addEventListener("change", (event) => {
     const select = event.target;
     if (select.id === "scenario" && select.value) void busy(() => chooseScenario(select.value));
+    if (select.id === "invoice-qr-sample" && invoiceQrSamples.some(([kind]) => kind === select.value)) {
+      void busy(async () => {
+        state.invoiceQrSample = select.value;
+        await loadSample();
+      });
+    }
     if (select.id === "location") void busy(async () => {
       state.locationAllowed = Boolean(select.value);
       remember("location", state.locationAllowed);
@@ -579,9 +662,20 @@ const root = document.querySelector("#app");
           state.data = await api("session/new", {});
           state.page = "checkout";
           state.lastInvoice = null;
-          await chooseScenario("familiar");
+          await chooseScenario(featuredScenario);
         });
         break;
+      case "use-example-order": {
+        const example = exampleInvoice();
+        if (!example || example.status !== "open") break;
+        void busy(async () => {
+          state.order = example.code;
+          state.orderInput = example.code;
+          state.manual = "";
+          await suggest();
+        });
+        break;
+      }
       case "qr-mode":
         state.mode = value;
         render();
@@ -625,7 +719,7 @@ const root = document.querySelector("#app");
         if (state.lastDraft) void busy(() => capture(state.lastDraft), "receipt-heading");
         break;
       case "restart":
-        void busy(() => chooseScenario("familiar"));
+        void busy(() => chooseScenario(state.scenarioId === featuredScenario ? "familiar" : featuredScenario), "scenario");
         break;
       case "use-invoice":
         void busy(() => openInvoice(value));
@@ -635,7 +729,7 @@ const root = document.querySelector("#app");
 
   api("bootstrap").then(async (data) => {
     state.data = data;
-    await busy(() => chooseScenario("familiar"));
+    await busy(() => chooseScenario(featuredScenario));
   }).catch((error) => {
     root.innerHTML = `<main class="loading"><h1>Đúng Quầy</h1><p class="error" role="alert">${escape(error.message)}</p><a href="/" class="btn">Tải lại</a></main>`;
   });
