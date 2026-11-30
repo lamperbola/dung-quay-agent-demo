@@ -1,0 +1,36 @@
+# Đúng Quầy
+
+Bản demo web theo proposal **Agent xác minh thanh toán đúng quầy**. Có ba quầy ở hai sảnh, hóa đơn thu ngân và sổ giao dịch mô phỏng.
+
+## Chạy trên máy
+
+Yêu cầu Node.js 20.19 trở lên. Từ thư mục này, chạy:
+
+```sh
+npm ci
+npm test
+npm run dev
+```
+
+Mở `http://127.0.0.1:8787`. Dùng `npm run dev -- --port 8791` để đổi cổng. Dữ liệu local được lưu trong tiến trình cho đến khi dừng máy chủ. Bản Sites dùng D1 để lưu theo cookie của phiên demo.
+
+## Thử các kịch bản
+
+| Kịch bản | Thao tác |
+| --- | --- |
+| Quầy quen, QR tĩnh | Chọn 35.000 ₫ hoặc nhập số tiền khác. Bấm **Kiểm tra QR** rồi xem bản xác nhận. |
+| Hai quầy cùng giá | Chọn kịch bản. Khi agent hỏi căn cứ, nhập `B-3502` và tra mã. |
+| Hóa đơn 49.000 ₫ | Kiểm tra QR hóa đơn `A-4901`. Bản xem trước lấy số tiền từ thu ngân. |
+| QR khác người nhận | Kiểm tra QR mẫu và xem hai định danh đã che trong bảng đối chiếu. |
+| QR sai số tiền | Kiểm tra QR mẫu để thấy 49.000 ₫ trên hóa đơn và 35.000 ₫ trên QR. |
+| QR chứa liên kết ngoài | Kiểm tra QR mẫu để thấy trạng thái **Cần xác minh**. |
+| Xác nhận hai lần | Xác nhận rồi chọn **Gửi lại xác nhận**. Cả hai lượt trả cùng mã giao dịch. |
+
+Ở tab **Thu ngân**, lập hóa đơn mới, tải QR hoặc chọn **Dùng**. Trên màn thanh toán, chọn **Tải ảnh QR** để thử đọc ảnh đã tải về. **Phiên demo mới** tạo một bộ hóa đơn mẫu mới. **Quyền riêng tư** cho phép tắt vị trí mô phỏng hoặc lịch sử, và xóa lịch sử gợi ý của phiên.
+
+## Agent và kiểm tra dữ liệu
+
+- API agent chọn bước tiếp theo từ vị trí mô phỏng, quầy do khách chỉ định hoặc mã trên phiếu. Mô hình logistic regression xếp hạng quầy theo khoảng cách, tần suất và khung giờ, học từ 18 ví dụ tổng hợp trong mã. Hai quầy cùng nằm trong vùng sai số luôn cần thêm căn cứ.
+- Trình duyệt đọc ảnh QR trên thiết bị. API kiểm tra cấu trúc và CRC của định dạng `QDEMO1` rồi so với hồ sơ quầy và hóa đơn đã lưu. Định dạng này chỉ dùng cho mã và người nhận mô phỏng.
+- Sau khi khách bấm xác nhận, API kiểm tra bản duyệt còn hiệu lực và ghi giao dịch với cập nhật phiên theo phiên bản. Yêu cầu lặp cho cùng bản duyệt trả lại biên nhận cũ.
+- Các ca `npm test` dùng dữ liệu tổng hợp. Điểm xếp hạng chỉ phục vụ demo.

@@ -1,0 +1,569 @@
+const MAX_AMOUNT = 10_000_000;
+const DRAFT_TTL = 300_000;
+const SESSION_TTL = 86_400;
+const COOKIE = "dq_demo";
+const SAFE_ID = /^[A-Z0-9-]{1,24}$/;
+const SESSION_ID = /^[a-f0-9-]{36}$/;
+const PAYEE_ID = /^DEMO-PAYEE-[0-9]{4}$/;
+
+class RequestError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const shops = [
+  { id: "com-goc-san", name: "Cơm Góc Sân", category: "Cơm phần", counter: "Sảnh A · Quầy 01", initials: "CS", tone: "iris", x: 0, y: 0, payee: "DEMO-PAYEE-2101" },
+  { id: "bun-quay-02", name: "Bún Quầy 02", category: "Bún và mì", counter: "Sảnh A · Quầy 02", initials: "B2", tone: "mint", x: 10, y: 0, payee: "DEMO-PAYEE-2102" },
+  { id: "ca-phe-hien", name: "Cà phê Hiên", category: "Đồ uống", counter: "Sảnh B · Quầy 03", initials: "CH", tone: "apricot", x: 50, y: 24, payee: "DEMO-PAYEE-2103" },
+];
+const locations = [
+  { id: "near-com", name: "Trước quầy cơm", accuracy: 7, x: -4, y: 0, hour: 12 },
+  { id: "between", name: "Giữa hai quầy sảnh A", accuracy: 18, x: 5, y: 0, hour: 12 },
+  { id: "near-coffee", name: "Trong sảnh B", accuracy: 6, x: 51, y: 24, hour: 9 },
+];
+const history = {
+  "com-goc-san": [
+    { amount: 35000, count: 4, hour: 12 },
+    { amount: 42000, count: 2, hour: 13 },
+  ],
+  "bun-quay-02": [
+    { amount: 35000, count: 2, hour: 12 },
+    { amount: 40000, count: 1, hour: 11 },
+  ],
+  "ca-phe-hien": [
+    { amount: 29000, count: 4, hour: 9 },
+    { amount: 39000, count: 1, hour: 10 },
+  ],
+};
+
+export const scenarios = [
+  { id: "familiar", name: "Quầy quen, QR tĩnh", location: "near-com", sample: "registered", guide: "Thử chọn một mức từng trả hoặc nhập số tiền của lần mua này." },
+  { id: "overlap", name: "Hai quầy cùng giá 35.000 ₫", location: "between", expectedOrder: "B-3502", sample: "invoice", guide: "Hai quầy cùng nằm trong vùng sai số. Mã in trên phiếu của bạn là B-3502." },
+  { id: "invoice-49", name: "Hóa đơn đổi thành 49.000 ₫", location: "near-com", order: "A-4901", sample: "invoice", guide: "Hóa đơn hôm nay có giá 49.000 ₫. Mức từng trả thường là 35.000 ₫." },
+  { id: "wrong-payee", name: "QR ghi người nhận khác", location: "near-com", order: "A-4901", sample: "wrong-payee", guide: "Hãy đối chiếu người nhận đọc từ QR với hồ sơ của quầy." },
+  { id: "wrong-amount", name: "QR sai số tiền hóa đơn", location: "near-com", order: "A-4901", sample: "wrong-amount", guide: "QR ghi 35.000 ₫. Thu ngân đã lập hóa đơn 49.000 ₫." },
+  { id: "unsupported", name: "QR chứa liên kết ngoài", location: "near-com", order: "A-4901", sample: "unsupported", guide: "Ảnh QR mẫu chứa địa chỉ minh họa. Agent sẽ yêu cầu kiểm tra lại mã." },
+  { id: "replay", name: "Xác nhận hai lần", location: "near-coffee", order: "C-2901", sample: "invoice", guide: "Xác nhận giao dịch, sau đó bấm Gửi lại xác nhận để kiểm tra sổ giao dịch." },
+];
+
+export function freshSession() {
+  return {
+    invoices: [
+      { code: "A-3501", shop: "com-goc-san", amount: 35000, status: "open" },
+      { code: "B-3502", shop: "bun-quay-02", amount: 35000, status: "open" },
+      { code: "A-4901", shop: "com-goc-san", amount: 49000, status: "open" },
+      { code: "C-2901", shop: "ca-phe-hien", amount: 29000, status: "open" },
+    ],
+    historyCleared: false,
+    draft: null,
+    ledger: [],
+  };
+}
+
+const shopById = (id) => shops.find((shop) => shop.id === id);
+const money = (amount) => new Intl.NumberFormat("vi-VN").format(amount) + " ₫";
+const mask = (id) => "•••• " + id.slice(-4);
+
+function publicShop(shop) {
+  const { id, name, category, counter, initials, tone } = shop;
+  return { id, name, category, counter, initials, tone };
+}
+
+function publicInvoice(invoice) {
+  return { ...invoice, merchant: shopById(invoice.shop).name };
+}
+
+function addTrace(trace, tool, title, message) {
+  trace.push({ tool, title, message });
+}
+
+function amountValue(value) {
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_AMOUNT) {
+    throw new RequestError("Nhập số tiền nguyên từ 1 đến " + money(MAX_AMOUNT) + ".");
+  }
+  return value;
+}
+
+function normalizeOrder(value) {
+  if (value == null || value === "") return "";
+  if (typeof value !== "string") throw new RequestError("Mã đơn cần ở dạng văn bản.");
+  const code = value.trim().toUpperCase();
+  if (code && !SAFE_ID.test(code)) throw new RequestError("Mã đơn chỉ gồm chữ, số và dấu gạch ngang.");
+  return code;
+}
+
+function amountsFor(shop, state, useHistory) {
+  if (state.historyCleared || useHistory !== true) return [];
+  return history[shop.id].slice().sort((a, b) => b.count - a.count).slice(0, 2)
+    .map(({ amount, count }) => ({ amount, count }));
+}
+
+const labeledExamples = [
+  [[.99, .90, .95], 1], [[.89, .68, .92], 1], [[.99, 0, 0], 1],
+  [[.67, .98, .94], 1], [[.76, .45, .80], 1], [[.89, .31, .42], 1],
+  [[.71, .78, .52], 1], [[.81, .65, .33], 1], [[.78, 0, 0], 1],
+  [[.02, .81, .92], 0], [[.21, .50, .34], 0], [[.32, 0, 0], 0],
+  [[.50, .08, .05], 0], [[.06, 0, 0], 0], [[.24, .71, .80], 0],
+  [[.44, .20, .52], 0], [[.41, .52, .20], 0], [[.31, .47, .89], 0],
+];
+
+const sigmoid = (value) => 1 / (1 + Math.exp(-value));
+
+function trainRanker() {
+  const fit = [0, 0, 0, 0];
+  for (let epoch = 0; epoch < 500; epoch += 1) {
+    for (const [features, label] of labeledExamples) {
+      const input = [1, ...features];
+      const error = label - sigmoid(input.reduce((sum, feature, index) => sum + feature * fit[index], 0));
+      input.forEach((feature, index) => {
+        fit[index] += 0.15 * (error * feature - (index === 0 ? 0 : .001 * fit[index]));
+      });
+    }
+  }
+  return fit;
+}
+
+const weights = trainRanker();
+
+function nearby(location, withHistory) {
+  const maxDistance = Math.max(35, location.accuracy * 2);
+  return shops.map((shop) => {
+    const distance = Math.hypot(location.x - shop.x, location.y - shop.y);
+    const visits = withHistory ? history[shop.id] : [];
+    const frequency = Math.min(visits.reduce((sum, visit) => sum + visit.count, 0) / 6, 1);
+    const timeAffinity = visits.length ? Math.max(...visits.map((visit) => Math.max(0, 1 - Math.abs(visit.hour - location.hour) / 4))) : 0;
+    const proximity = Math.max(0, 1 - distance / maxDistance);
+    const score = sigmoid(weights[0] + weights[1] * proximity + weights[2] * frequency + weights[3] * timeAffinity);
+    return { shop, distance, score };
+  }).filter(({ distance }) => distance <= maxDistance).sort((a, b) => b.score - a.score || a.distance - b.distance);
+}
+
+function resolveIntent(state, input, trace) {
+  const code = normalizeOrder(input.order);
+  const manual = input.merchant ? shopById(input.merchant) : null;
+  const location = input.location ? locations.find((item) => item.id === input.location) : null;
+  if (input.merchant && !manual) throw new RequestError("Quầy đã chọn không tồn tại.");
+  if (input.location && !location) throw new RequestError("Vị trí mô phỏng đã chọn không tồn tại.");
+
+  if (code) {
+    const invoice = state.invoices.find((item) => item.code === code);
+    addTrace(trace, "lookup_invoice", "Tra hóa đơn thu ngân", invoice ? "Tìm thấy " + code + " với số tiền " + money(invoice.amount) + "." : "Chưa tìm thấy hóa đơn " + code + ".");
+    if (!invoice) return { prompt: "Kiểm tra mã trên phiếu của quầy và nhập lại." };
+    const shop = shopById(invoice.shop);
+    if (manual && manual.id !== shop.id) {
+      return { prompt: "Mã " + code + " thuộc " + shop.name + ". Hãy kiểm tra quầy đã chọn.", candidates: [shop, manual] };
+    }
+    if (invoice.status !== "open") {
+      return { prompt: "Hóa đơn này đã được thanh toán. Bạn có thể xem lại giao dịch hoặc dùng một hóa đơn mới." };
+    }
+    return { shop, invoice, source: "invoice" };
+  }
+  if (manual) {
+    addTrace(trace, "select_merchant", "Nhận quầy khách chọn", manual.name + " được dùng để tra hồ sơ.");
+    return { shop: manual, source: "manual" };
+  }
+  if (!location) {
+    addTrace(trace, "request_context", "Hỏi quầy hoặc mã đơn", "Phiên chưa bật vị trí mô phỏng.");
+    return { prompt: "Chọn quầy hoặc nhập mã đơn trên phiếu.", candidates: shops };
+  }
+
+  const withHistory = input.history === true && !state.historyCleared;
+  const ranked = nearby(location, withHistory);
+  addTrace(trace, "nearby_merchants", "Tìm quầy trong vùng vị trí", ranked.length + " quầy gần điểm mô phỏng, sai số ±" + location.accuracy + " m.");
+  addTrace(trace, "rank_merchants", "Xếp hạng quầy", withHistory ? "Dùng khoảng cách, lượt mua và khung giờ trong lịch sử mô phỏng." : "Dùng khoảng cách ước tính.");
+  const [first, second] = ranked;
+  const overlaps = second && first.distance <= location.accuracy && second.distance <= location.accuracy;
+  const tooClose = second && first.score - second.score < .10;
+  if (!first || overlaps || tooClose || first.distance > location.accuracy + 12) {
+    const candidates = ranked.map((entry) => entry.shop);
+    const prompt = overlaps
+      ? "Cả hai quầy cùng nằm trong vùng sai số. Nhập mã trên phiếu hoặc chọn đúng quầy."
+      : "Vị trí chưa đủ rõ. Nhập mã đơn hoặc chọn quầy để tiếp tục.";
+    addTrace(trace, "request_context", "Yêu cầu thêm căn cứ", prompt);
+    return { prompt, candidates: candidates.length ? candidates : shops };
+  }
+  return { shop: first.shop, source: "ranked" };
+}
+
+function suggestion(state, intent, input, trace) {
+  if (!intent.shop) {
+    return { status: "needs_context", prompt: intent.prompt, candidates: (intent.candidates || shops).map(publicShop), trace };
+  }
+  const suggestions = intent.invoice ? [] : amountsFor(intent.shop, state, input.history);
+  addTrace(trace, "merchant_profile", "Tra hồ sơ quầy", "Người nhận đã đăng ký của " + intent.shop.name + " là " + mask(intent.shop.payee) + ".");
+  if (intent.invoice) {
+    addTrace(trace, "amount_source", "Lấy số tiền hóa đơn", money(intent.invoice.amount) + " từ hóa đơn " + intent.invoice.code + ".");
+  } else {
+    addTrace(trace, "amount_source", "Chuẩn bị lựa chọn số tiền", suggestions.length ? "Có " + suggestions.length + " mức từng trả tại quầy." : "Để khách nhập số tiền lần mua này.");
+  }
+  return {
+    status: "identified",
+    merchant: publicShop(intent.shop),
+    recipient: mask(intent.shop.payee),
+    invoice: intent.invoice ? publicInvoice(intent.invoice) : null,
+    source: intent.source,
+    amounts: suggestions,
+    trace,
+  };
+}
+
+function crc16(text) {
+  let crc = 0xffff;
+  for (const char of text) {
+    crc ^= char.charCodeAt(0) << 8;
+    for (let bit = 0; bit < 8; bit += 1) {
+      const top = crc & 0x8000;
+      crc = (crc << 1) & 0xffff;
+      if (top) crc ^= 0x1021;
+    }
+  }
+  return crc.toString(16).toUpperCase().padStart(4, "0");
+}
+
+export function demoPayload({ payee, amount = 0, order = "-" }) {
+  const content = ["QDEMO1", order === "-" ? "STATIC" : "INVOICE", payee, amount, order].join("|");
+  return content + "|" + crc16(content);
+}
+
+export function parseQr(input) {
+  if (input?.kind === "undecodable") return { problem: "Chưa đọc được QR trong ảnh. Hãy chụp lại hoặc dùng ảnh rõ hơn." };
+  const payload = input?.payload;
+  if (typeof payload !== "string" || !payload.startsWith("QDEMO1|")) {
+    return { problem: "QR nằm ngoài định dạng thanh toán mô phỏng. Hãy kiểm tra lại mã tại quầy." };
+  }
+  if (payload.length > 128) return { problem: "Cấu trúc QR mô phỏng chưa hợp lệ." };
+  const parts = payload.split("|");
+  const [, kind, recipient, amount, order, checksum] = parts;
+  const validAmount = /^(0|[1-9][0-9]{0,7})$/.test(amount || "") && Number(amount) <= MAX_AMOUNT;
+  const validKind = (kind === "STATIC" && order === "-" && amount === "0")
+    || (kind === "INVOICE" && order !== "-" && SAFE_ID.test(order || "") && Number(amount) > 0);
+  if (parts.length !== 6 || !PAYEE_ID.test(recipient || "") || !validAmount || !validKind || !/^[0-9A-F]{4}$/.test(checksum || "")) {
+    return { problem: "Cấu trúc QR mô phỏng chưa hợp lệ." };
+  }
+  if (crc16(parts.slice(0, -1).join("|")) !== checksum) {
+    return { problem: "Mã có lỗi kiểm tra toàn vẹn CRC. Hãy lấy lại QR tại quầy." };
+  }
+  return { kind, recipient, amount: Number(amount) || null, order: order === "-" ? null : order };
+}
+
+function field(label, expected, observed, status) {
+  return { label, expected, observed, status };
+}
+
+function checkQr(state, input, now) {
+  const trace = [];
+  const intent = resolveIntent(state, input, trace);
+  const context = suggestion(state, intent, input, trace);
+  if (!intent.shop) return context;
+
+  const qrInput = input.qr?.kind === "registered"
+    ? { payload: demoPayload({ payee: intent.shop.payee }) }
+    : input.qr;
+  const qr = parseQr(qrInput);
+  addTrace(trace, "parse_qr", "Đọc và kiểm tra QR", qr.problem || (qr.kind === "STATIC" ? "Đọc được QR tĩnh, CRC hợp lệ." : "Đọc được QR hóa đơn, CRC hợp lệ."));
+  if (qr.problem) {
+    return { ...context, status: "needs_review", message: qr.problem, fields: [], trace };
+  }
+
+  const expectedPayee = intent.shop.payee;
+  const fields = [
+    field("Người nhận", mask(expectedPayee), mask(qr.recipient), expectedPayee === qr.recipient ? "match" : "mismatch"),
+  ];
+  const qrIsInvoice = qr.kind === "INVOICE";
+  if (intent.invoice) {
+    if (qrIsInvoice) {
+      fields.push(field("Mã đơn", intent.invoice.code, qr.order, qr.order === intent.invoice.code ? "match" : "mismatch"));
+      fields.push(field("Số tiền", money(intent.invoice.amount), money(qr.amount), qr.amount === intent.invoice.amount ? "match" : "mismatch"));
+    } else {
+      fields.push(field("Số tiền", money(intent.invoice.amount) + " · Hóa đơn", "QR tĩnh", "info"));
+    }
+  } else if (qrIsInvoice) {
+    fields.push(field("Mã đơn", "Chờ mã trên phiếu", qr.order, "pending"));
+    fields.push(field("Số tiền", "Chờ tra hóa đơn", money(qr.amount), "pending"));
+  } else if (input.amount !== undefined && input.amount !== null && input.amount !== "") {
+    fields.push(field("Số tiền khách nhập", money(amountValue(input.amount)), "QR tĩnh", "info"));
+  }
+
+  const mismatch = fields.filter((value) => value.status === "mismatch");
+  addTrace(trace, "compare_evidence", "Đối chiếu với hồ sơ thu ngân", mismatch.length ? "Phát hiện lệch " + mismatch.map(({ label }) => label.toLowerCase()).join(", ") + "." : "Các trường có căn cứ đối chiếu đã khớp.");
+  if (mismatch.length) {
+    return { ...context, status: "mismatch", message: "Kiểm tra lại " + mismatch.map(({ label }) => label.toLowerCase()).join(" và ") + " với thu ngân.", fields, trace };
+  }
+  if (!intent.invoice && qrIsInvoice) {
+    const message = "Nhập mã in trên phiếu để agent lấy hóa đơn từ thu ngân.";
+    addTrace(trace, "request_context", "Yêu cầu mã trên phiếu", message);
+    return { ...context, status: "needs_review", message, fields, trace };
+  }
+  if (!intent.invoice && (input.amount === undefined || input.amount === null || input.amount === "")) {
+    const message = "Chọn một mức từng trả hoặc nhập số tiền của lần mua này.";
+    addTrace(trace, "request_amount", "Yêu cầu chọn số tiền", message);
+    return { ...context, status: "needs_review", message, fields, trace };
+  }
+
+  const amount = intent.invoice?.amount ?? amountValue(input.amount);
+  const amountSource = intent.invoice ? "Hóa đơn " + intent.invoice.code : "Khách chọn hoặc nhập";
+  const draft = {
+    id: crypto.randomUUID(),
+    merchantId: intent.shop.id,
+    recipient: intent.shop.payee,
+    amount,
+    amountSource,
+    order: intent.invoice?.code ?? null,
+    expiresAt: now + DRAFT_TTL,
+  };
+  state.draft = draft;
+  addTrace(trace, "create_preview", "Soạn bản xác nhận", "Gắn " + money(amount) + " với " + intent.shop.name + " và chờ khách duyệt.");
+  return {
+    ...context, status: "match", message: "Bạn có thể kiểm tra lại thông tin và xác nhận.",
+    fields, preview: { ...draft, merchant: intent.shop.name, recipient: mask(draft.recipient) }, trace,
+  };
+}
+
+function confirm(state, input, now) {
+  if (input.confirmed !== true || typeof input.draft !== "string" || !SESSION_ID.test(input.draft)) {
+    throw new RequestError("Hãy xác nhận từ bản xem trước của giao dịch.");
+  }
+  const existing = state.ledger.find((item) => item.draftId === input.draft);
+  if (existing) {
+    return { receipt: existing, replayed: true, trace: [{ tool: "record_once", title: "Trả lại giao dịch đã ghi", message: "Bản xác nhận đã được xử lý trước đó." }] };
+  }
+  const draft = state.draft;
+  if (!draft || draft.id !== input.draft || draft.expiresAt <= now) {
+    throw new RequestError("Bản xem trước đã thay đổi hoặc hết hạn. Hãy kiểm tra lại QR.", 409);
+  }
+  const shop = shopById(draft.merchantId);
+  const invoice = draft.order ? state.invoices.find((item) => item.code === draft.order) : null;
+  if (shop?.payee !== draft.recipient || (draft.order && (!invoice || invoice.status !== "open" || invoice.shop !== shop.id || invoice.amount !== draft.amount))) {
+    throw new RequestError("Thông tin thu ngân đã thay đổi. Hãy kiểm tra lại giao dịch.", 409);
+  }
+  if (state.ledger.length >= 100) {
+    throw new RequestError("Sổ demo đã đầy. Mở phiên demo mới để tiếp tục.", 409);
+  }
+  const receipt = {
+    id: "DQ-" + crypto.randomUUID().slice(0, 8).toUpperCase(),
+    draftId: draft.id,
+    merchant: shop.name,
+    merchantId: shop.id,
+    recipient: mask(draft.recipient),
+    amount: draft.amount,
+    order: draft.order,
+    createdAt: new Date(now).toISOString(),
+  };
+  if (invoice) invoice.status = "paid";
+  state.ledger.unshift(receipt);
+  state.draft = null;
+  return { receipt, replayed: false, trace: [{ tool: "record_once", title: "Ghi giao dịch mô phỏng", message: "Đã ghi " + receipt.id + " với số tiền " + money(receipt.amount) + "." }] };
+}
+
+function sampleQr(state, params) {
+  const kind = params.get("kind");
+  if (kind === "unsupported") return { payload: "https://example.invalid/qr-demo", title: "QR liên kết minh họa" };
+  if (kind === "registered") {
+    const shop = shopById(params.get("merchant"));
+    if (!shop) throw new RequestError("Chọn quầy để lấy mã đã đăng ký.");
+    return { payload: demoPayload({ payee: shop.payee }), title: "QR của " + shop.name };
+  }
+  if (!["invoice", "wrong-payee", "wrong-amount", "bad-crc"].includes(kind)) {
+    throw new RequestError("Không tìm thấy loại mã QR mẫu này.");
+  }
+  const code = normalizeOrder(params.get("order"));
+  const invoice = state.invoices.find((item) => item.code === code);
+  if (!invoice) throw new RequestError("Nhập mã đơn hợp lệ để lấy QR mẫu.");
+  const shop = shopById(invoice.shop);
+  const payee = kind === "wrong-payee" ? "DEMO-PAYEE-9007" : shop.payee;
+  const amount = kind === "wrong-amount" ? (invoice.amount === 35000 ? 49000 : 35000) : invoice.amount;
+  const payload = demoPayload({ payee, amount, order: code });
+  if (kind === "bad-crc") {
+    return { payload: payload.slice(0, -1) + (payload.endsWith("A") ? "B" : "A"), title: "QR lỗi CRC mẫu" };
+  }
+  const title = { invoice: "QR hóa đơn " + code, "wrong-payee": "QR lệch người nhận mẫu", "wrong-amount": "QR lệch số tiền mẫu" }[kind];
+  return { payload, title };
+}
+
+export function memoryStore() {
+  const sessions = new Map();
+  return {
+    async read(id) {
+      const row = sessions.get(id);
+      return row ? { revision: row.revision, state: structuredClone(row.state) } : { revision: 0, state: freshSession() };
+    },
+    async write(id, revision, state) {
+      if ((sessions.get(id)?.revision ?? 0) !== revision) return false;
+      const time = Date.now();
+      if (sessions.size > 1000) {
+        for (const [session, row] of sessions) {
+          if (time - row.updatedAt > SESSION_TTL * 1000) sessions.delete(session);
+        }
+        if (sessions.size > 1000 && !sessions.has(id)) throw new RequestError("Máy chủ demo đang bận.", 503);
+      }
+      sessions.set(id, { revision: revision + 1, state: structuredClone(state), updatedAt: time });
+      return true;
+    },
+  };
+}
+
+function d1Store(db) {
+  if (!db) throw new RequestError("Kho dữ liệu demo chưa sẵn sàng.", 503);
+  return {
+    async read(id) {
+      const row = await db.prepare("SELECT revision, body FROM demo_sessions WHERE id = ?").bind(id).first();
+      return row ? { revision: row.revision, state: JSON.parse(row.body) } : { revision: 0, state: freshSession() };
+    },
+    async write(id, revision, state) {
+      const body = JSON.stringify(state);
+      const result = revision === 0
+        ? await db.prepare("INSERT OR IGNORE INTO demo_sessions (id, revision, body) VALUES (?, 1, ?)").bind(id, body).run()
+        : await db.prepare("UPDATE demo_sessions SET body = ?, revision = revision + 1 WHERE id = ? AND revision = ?").bind(body, id, revision).run();
+      return result.meta.changes === 1;
+    },
+  };
+}
+
+async function transact(store, session, update) {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const { revision, state } = await store.read(session);
+    const result = update(state);
+    if (await store.write(session, revision, state)) return result;
+  }
+  throw new RequestError("Có thao tác đồng thời. Thử lại sau khi thao tác đó hoàn tất.", 409);
+}
+
+async function bodyJson(request) {
+  if (!request.headers.get("content-type")?.startsWith("application/json")) {
+    throw new RequestError("Yêu cầu cần dùng JSON.", 415);
+  }
+  const reader = request.body?.getReader();
+  if (!reader) throw new RequestError("Thiếu nội dung yêu cầu.");
+  const decode = new TextDecoder();
+  let raw = "";
+  let size = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > 8192) {
+      await reader.cancel();
+      throw new RequestError("Yêu cầu vượt quá kích thước cho phép.", 413);
+    }
+    raw += decode.decode(value, { stream: true });
+  }
+  try {
+    const parsed = JSON.parse(raw + decode.decode());
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("expected object");
+    return parsed;
+  } catch {
+    throw new RequestError("Yêu cầu JSON chưa hợp lệ.");
+  }
+}
+
+const responseHeaders = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'self' https://chatgpt.com; object-src 'none'; base-uri 'none'; form-action 'self'",
+  "Cache-Control": "no-store",
+};
+
+function json(data, status = 200, cookie = null) {
+  const headers = { ...responseHeaders, "Content-Type": "application/json; charset=utf-8" };
+  if (cookie) headers["Set-Cookie"] = cookie;
+  return new Response(JSON.stringify(data), { status, headers });
+}
+
+function sessionCookie(id, url) {
+  return COOKIE + "=" + id + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" + SESSION_TTL + (url.protocol === "https:" ? "; Secure" : "");
+}
+
+function sessionFrom(request) {
+  return request.headers.get("cookie")?.split(";").map((part) => part.trim())
+    .find((part) => part.startsWith(COOKIE + "="))?.slice(COOKIE.length + 1);
+}
+
+function sessionOverview(state) {
+  return {
+    merchants: shops.map(publicShop),
+    locations: locations.map(({ id, name, accuracy }) => ({ id, name, accuracy })),
+    scenarios,
+    historyCleared: state.historyCleared,
+    receipts: state.ledger,
+    invoices: state.invoices.map(publicInvoice),
+  };
+}
+
+export async function handle(request, store, assets) {
+  const url = new URL(request.url);
+  const route = url.pathname;
+  if (!route.startsWith("/api/")) {
+    const asset = assets[route === "/" ? "/index.html" : route];
+    if (!asset || !["GET", "HEAD"].includes(request.method)) return new Response("Not found", { status: 404, headers: responseHeaders });
+    return new Response(request.method === "HEAD" ? null : asset.body, { headers: { ...responseHeaders, "Content-Type": asset.type } });
+  }
+
+  try {
+    let session = sessionFrom(request);
+    let cookie = null;
+    if (!SESSION_ID.test(session || "") || (request.method === "POST" && route === "/api/session/new")) {
+      session = crypto.randomUUID();
+      cookie = sessionCookie(session, url);
+    }
+    if (request.method === "GET") {
+      const { state } = await store.read(session);
+      if (route === "/api/bootstrap") return json(sessionOverview(state), 200, cookie);
+      if (route === "/api/qr") return json(sampleQr(state, url.searchParams), 200, cookie);
+      throw new RequestError("Không tìm thấy API này.", 404);
+    }
+    if (request.method !== "POST") throw new RequestError("Phương thức không được hỗ trợ.", 405);
+    const origin = request.headers.get("Origin");
+    if (origin && origin !== url.origin && request.headers.get("sec-fetch-site") !== "same-origin") throw new RequestError("Yêu cầu cần đến từ trang demo.", 403);
+    const input = await bodyJson(request);
+    if (route === "/api/session/new") return json(sessionOverview(freshSession()), 200, cookie);
+    const now = Date.now();
+
+    const result = await transact(store, session, (state) => {
+      switch (route) {
+        case "/api/agent/suggest": {
+          const trace = [];
+          const choice = resolveIntent(state, input, trace);
+          state.draft = null;
+          return suggestion(state, choice, input, trace);
+        }
+        case "/api/agent/check":
+          state.draft = null;
+          return checkQr(state, input, now);
+        case "/api/agent/confirm":
+          return confirm(state, input, now);
+        case "/api/cashier/invoices": {
+          const shop = shopById(input.merchant);
+          if (!shop) throw new RequestError("Chọn quầy trước khi tạo hóa đơn.");
+          if (state.invoices.length >= 100) throw new RequestError("Phiên demo đã có 100 hóa đơn.", 409);
+          const amount = amountValue(input.amount);
+          const code = "D-" + crypto.randomUUID().slice(0, 8).toUpperCase();
+          const invoice = { code, shop: shop.id, amount, status: "open" };
+          state.invoices.push(invoice);
+          return { invoice: publicInvoice(invoice), payload: demoPayload({ payee: shop.payee, amount, order: code }) };
+        }
+        case "/api/privacy/history":
+          state.historyCleared = true;
+          state.draft = null;
+          return { historyCleared: true };
+        default:
+          throw new RequestError("Không tìm thấy API này.", 404);
+      }
+    });
+    return json(result, 200, cookie);
+  } catch (error) {
+    if (error instanceof RequestError) return json({ error: error.message }, error.status);
+    console.error("Demo request failed", error?.name);
+    return json({ error: "Có lỗi khi xử lý giao dịch mô phỏng. Hãy thử lại." }, 500);
+  }
+}
+
+export default {
+  fetch(request, env) {
+    if (!env.DB && new URL(request.url).pathname.startsWith("/api/")) {
+      return json({ error: "Kho dữ liệu demo chưa sẵn sàng." }, 503);
+    }
+    return handle(request, env.DB ? d1Store(env.DB) : null, SITE_ASSETS);
+  },
+};
