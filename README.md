@@ -2,7 +2,24 @@
 
 Bản demo web theo proposal **Agent xác minh thanh toán đúng quầy**. Có ba quầy ở hai sảnh, hóa đơn thu ngân và sổ giao dịch mô phỏng.
 
-## Chạy trên máy
+## Chạy backend Python
+
+Dùng Python 3.11 trở lên. Từ thư mục này, chuẩn bị tài nguyên QR cho trình duyệt nếu chưa cài rồi chạy máy chủ.
+
+```sh
+npm ci
+python -B -m python_backend.app
+```
+
+Mở [http://127.0.0.1:8788](http://127.0.0.1:8788). Python phục vụ giao diện có sẵn và xử lý toàn bộ API agent. SQLite lưu hóa đơn và giao dịch mô phỏng trong `.data/dung-quay-python.sqlite3`.
+
+- `python_backend/app.py` chứa các route `/api/agent/suggest`, `/api/agent/check` và `/api/agent/confirm`.
+- `python_backend/agent.py` xếp hạng quầy bằng logistic regression, đối chiếu QR và tạo bản duyệt giao dịch.
+- `python_backend/store.py` ghi hóa đơn và giao dịch trong phiên SQLite. Hai lượt xác nhận cùng bản duyệt dùng chung một biên nhận.
+
+Chạy kiểm thử bằng `python -B -m unittest discover -s python_backend/tests`. Có thể chọn cổng và cơ sở dữ liệu qua `--port` và `--database`.
+
+## Chạy bản Node.js
 
 Yêu cầu Node.js 20.19 trở lên. Từ thư mục này, chạy:
 
