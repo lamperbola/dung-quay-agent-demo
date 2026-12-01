@@ -4,19 +4,30 @@ from binascii import crc_hqx
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from hashlib import sha256
+import hmac
 from math import exp, hypot
+import os
 import re
 from time import time_ns
 from uuid import uuid4
 
-from .demo_data import HISTORY, LOCATIONS_BY_ID, SHOPS, SHOPS_BY_ID, Shop, public_invoice
+from .demo_data import (
+    HISTORY, LOCATIONS_BY_ID, SHOPS, SHOPS_BY_ID, Shop, public_case, public_invoice, public_payment_intent,
+)
 from .payment_qr import REVIEW, read_payment_qr
 
 MAX_AMOUNT = 10_000_000
 DRAFT_TTL_MS = 5 * 60 * 1000
+TRUSTFLOW_TTL_MS = 5 * 60 * 1000
 ORDER_CODE = re.compile(r"[A-Z0-9-]{1,24}")
 PAYEE_ID = re.compile(r"DEMO-PAYEE-[0-9]{4}")
 SESSION_ID = re.compile(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}")
+TRUSTFLOW_ID = SESSION_ID
+TRUSTFLOW_SIGNATURE = re.compile(r"[0-9a-f]{64}")
+TRUSTFLOW_CASE_ID = re.compile(r"TF-[A-F0-9]{8}")
+TRUSTFLOW_PREFIX = "QTF1"
+TRUSTFLOW_POLICY_VERSION = "trustflow-v1"
 
 
 class RequestError(Exception):
@@ -39,6 +50,12 @@ class DecodedQr:
     recipient: str
     amount: int | None
     order: str | None
+
+
+@dataclass(frozen=True)
+class DecodedTrustflow:
+    intent_id: str
+    signature: str
 
 
 TRAINING_EXAMPLES = (
@@ -227,6 +244,67 @@ def demo_payload(payee, amount=0, order="-"):
     return f"{body}|{crc_hqx(body.encode('ascii'), 0xFFFF):04X}"
 
 
+def trustflow_secret():
+    return os.environ.get("TRUSTFLOW_HMAC_KEY", "").strip() or "demo-only-trustflow-signing-key"
+
+
+def intent_message(intent):
+    return "|".join(str(value) for value in (
+        TRUSTFLOW_PREFIX, intent["id"], intent["merchantId"], intent["recipient"], intent["amount"],
+        intent["currency"], intent["order"], intent["issuedAt"], intent["expiresAt"], intent["nonce"],
+    ))
+
+
+def sign_intent(intent):
+    return hmac.new(trustflow_secret().encode(), intent_message(intent).encode(), sha256).hexdigest()
+
+
+def valid_intent_signature(intent, signature):
+    return bool(TRUSTFLOW_SIGNATURE.fullmatch(signature)) and hmac.compare_digest(sign_intent(intent), signature)
+
+
+def parse_trustflow(raw):
+    payload = raw.get("payload") if isinstance(raw, dict) else None
+    if not isinstance(payload, str) or not payload.startswith(TRUSTFLOW_PREFIX + "|"):
+        raise ValueError("Payment Intent QR chưa hợp lệ.")
+    parts = payload.split("|")
+    if len(parts) != 3 or not TRUSTFLOW_ID.fullmatch(parts[1]) or not TRUSTFLOW_SIGNATURE.fullmatch(parts[2]):
+        raise ValueError("Cấu trúc Payment Intent QR chưa hợp lệ.")
+    return DecodedTrustflow(parts[1], parts[2])
+
+
+def agent_run_entry(agent, source, authority, status, summary, evidence_ids=()):
+    return {
+        "agent": agent, "source": source, "authority": authority, "status": status,
+        "summary": summary, "evidenceIds": list(evidence_ids),
+    }
+
+
+def policy_result(decision, reason_codes):
+    return {"version": TRUSTFLOW_POLICY_VERSION, "decision": decision, "reasonCodes": reason_codes}
+
+
+def add_case_event(record, event_type, actor, message, now):
+    record["events"].insert(0, {
+        "id": str(uuid4()), "type": event_type, "actor": actor, "message": message, "at": now,
+    })
+    del record["events"][20:]
+    record["updatedAt"] = now
+
+
+def create_preview(state, shop, invoice, amount, intent_id=None):
+    draft = {
+        "id": str(uuid4()), "merchantId": shop.id, "recipient": shop.payee,
+        "amount": amount, "amountSource": f"Hóa đơn {invoice['code']}" if invoice else "Khách chọn hoặc nhập",
+        "order": invoice["code"] if invoice else None,
+        "expiresAt": time_ns() // 1_000_000 + DRAFT_TTL_MS,
+    }
+    if intent_id:
+        draft["intentId"] = intent_id
+    state["draft"] = draft
+    return draft
+
+
 def decode_qr(raw):
     raw = raw if isinstance(raw, dict) else {}
     if raw.get("kind") == "undecodable":
@@ -269,8 +347,115 @@ def external_scan(raw):
         return False
     payload = raw.get("payload")
     if isinstance(payload, str):
-        return not payload.startswith("QDEMO1|")
+        return not payload.startswith(("QDEMO1|", TRUSTFLOW_PREFIX + "|"))
     return raw.get("kind") in ("unsupported", "undecodable")
+
+
+def check_payment_intent(state, context, intent, qr, trace):
+    now = time_ns() // 1_000_000
+    agent_run = [agent_run_entry(
+        "QR Forensics Agent", "QR DATA", "read-only", "passed",
+        "Đọc được Payment Intent QR có chữ ký.", ("qr.intent",),
+    )]
+    payment_intent = next((item for item in state.get("paymentIntents", []) if item["id"] == qr.intent_id), None)
+    case_record = next(
+        (item for item in state.get("cases", []) if payment_intent and item["id"] == payment_intent.get("caseId")), None,
+    )
+    reasons = []
+    if not payment_intent:
+        reasons.append("INTENT_NOT_FOUND")
+    if payment_intent and not case_record:
+        reasons.append("CASE_NOT_FOUND")
+    if payment_intent and not valid_intent_signature(payment_intent, qr.signature):
+        reasons.append("INTENT_SIGNATURE_INVALID")
+    if payment_intent and payment_intent["status"] == "held":
+        reasons.append("INTENT_HELD")
+    elif payment_intent and payment_intent["status"] != "active":
+        reasons.append("INTENT_NOT_ACTIVE")
+    if case_record and case_record["status"] == "reviewed":
+        reasons.append("CASE_REVIEWED_KEEP_HOLD")
+    if payment_intent and payment_intent["expiresAt"] <= now:
+        reasons.append("INTENT_EXPIRED")
+    if not intent.invoice:
+        reasons.append("INVOICE_REQUIRED")
+    if payment_intent and intent.invoice and (
+        payment_intent["merchantId"] != intent.shop.id
+        or payment_intent["recipient"] != intent.shop.payee
+        or payment_intent["order"] != intent.invoice["code"]
+        or payment_intent["amount"] != intent.invoice["amount"]
+        or payment_intent["currency"] != "704"
+    ):
+        reasons.append("INTENT_MISMATCH")
+
+    summary = (
+        "Payment Intent chưa đủ căn cứ để xác minh: " + ", ".join(reasons) + "."
+        if reasons else "Merchant, người nhận, hóa đơn và số tiền đều khớp Payment Intent."
+    )
+    agent_run.append(agent_run_entry(
+        "Payment Intent Agent", "TRUST REGISTRY", "read-only", "blocked" if reasons else "passed", summary,
+        ("invoice", "merchant.profile", "payment-intent:" + qr.intent_id),
+    ))
+    decision = "HOLD" if reasons else "ALLOW"
+    policy = policy_result(decision, reasons)
+    agent_run.append(agent_run_entry(
+        "Policy Guardian", "POLICY RULE", "can-hold-never-release", "held" if reasons else "passed",
+        "Tạm dừng an toàn; AI không thể tự giải phóng giao dịch."
+        if reasons else "Cho phép tạo bản xem trước; khách vẫn là người xác nhận.",
+        tuple("rule:" + reason for reason in reasons),
+    ))
+    note(trace, "payment_intent", "Kiểm chứng Payment Intent", summary)
+    note(trace, "policy_guardian", "Policy Guardian",
+         "HOLD: không tạo bản xem trước; cần xác minh hoặc hành động của con người."
+         if reasons else "ALLOW: đủ căn cứ để tạo bản xem trước, chưa có tiền nào được chuyển.")
+    if case_record:
+        reviewed_hold = case_record["status"] == "reviewed"
+        case_record["policy"] = policy
+        case_record["agentRun"] = agent_run
+        if reviewed_hold:
+            add_case_event(
+                case_record, "POST_REVIEW_RETRY_BLOCKED", "Payment Orchestrator",
+                "Payment Intent vẫn bị giữ theo quyết định TrustOps; không tạo bản xem trước mới.", now,
+            )
+        else:
+            case_record["status"] = "held" if reasons else "allowed"
+            add_case_event(
+                case_record, "PAYMENT_INTENT_HELD" if reasons else "PAYMENT_INTENT_ALLOWED",
+                "Payment Orchestrator",
+                "Policy Guardian giữ giao dịch trước khi tiền có thể đi."
+                if reasons else "Các specialist agents đồng thuận cho phép tạo bản xem trước.",
+                now,
+            )
+
+    fields = [field(
+        "Payment Intent", f"Hóa đơn {intent.invoice['code']}" if intent.invoice else "Cần hóa đơn",
+        "Đã tìm thấy" if payment_intent else "Không tìm thấy",
+        "match" if payment_intent and intent.invoice else "pending",
+    )]
+    if payment_intent and intent.invoice:
+        fields.extend((
+            field("Người nhận", mask(intent.shop.payee), mask(payment_intent["recipient"]),
+                  "match" if payment_intent["recipient"] == intent.shop.payee else "mismatch"),
+            field("Số tiền", money(intent.invoice["amount"]), money(payment_intent["amount"]),
+                  "match" if payment_intent["amount"] == intent.invoice["amount"] else "mismatch"),
+        ))
+    if reasons:
+        return {
+            **context, "status": "needs_review",
+            "message": "Tạm dừng an toàn: " + ", ".join(reasons),
+            "fields": fields, "policy": policy, "agentRun": agent_run,
+            "case": public_case(case_record) if case_record else None, "trace": trace,
+        }
+
+    assert payment_intent is not None and intent.invoice is not None and case_record is not None
+    draft = create_preview(state, intent.shop, intent.invoice, intent.invoice["amount"], payment_intent["id"])
+    note(trace, "create_preview", "Soạn bản xác nhận",
+         f"Gắn {money(draft['amount'])} với Payment Intent {payment_intent['id'][:8]}.")
+    return {
+        **context, "status": "match", "message": "Payment Intent đã được xác minh. Bạn có thể kiểm tra lại và xác nhận.",
+        "fields": fields, "policy": policy, "agentRun": agent_run,
+        "case": public_case(case_record),
+        "preview": {**draft, "merchant": intent.shop.name, "recipient": mask(draft["recipient"])}, "trace": trace,
+    }
 
 
 def inspect_external(state, data, raw):
@@ -311,6 +496,16 @@ def check_qr(state, data, location_choice=None):
 
     if isinstance(raw, dict) and raw.get("kind") == "registered":
         raw = {"payload": demo_payload(shop.payee)}
+    payload = raw.get("payload") if isinstance(raw, dict) else None
+    if isinstance(payload, str) and payload.startswith(TRUSTFLOW_PREFIX + "|"):
+        try:
+            trustflow = parse_trustflow(raw)
+        except ValueError as error:
+            message = str(error)
+            note(trace, "parse_qr", "Đọc và kiểm tra QR", message)
+            return {**context, "status": "needs_review", "message": message, "fields": []}
+        note(trace, "parse_qr", "Đọc và kiểm tra QR", "Đọc được Payment Intent QR có chữ ký.")
+        return check_payment_intent(state, context, intent, trustflow, trace)
     try:
         qr = decode_qr(raw)
     except ValueError as error:
@@ -351,13 +546,7 @@ def check_qr(state, data, location_choice=None):
         return {**context, "status": "needs_review", "message": message}
 
     amount = invoice["amount"] if invoice else entered
-    draft = {
-        "id": str(uuid4()), "merchantId": shop.id, "recipient": shop.payee,
-        "amount": amount, "amountSource": f"Hóa đơn {invoice['code']}" if invoice else "Khách chọn hoặc nhập",
-        "order": invoice["code"] if invoice else None,
-        "expiresAt": time_ns() // 1_000_000 + DRAFT_TTL_MS,
-    }
-    state["draft"] = draft
+    draft = create_preview(state, shop, invoice, amount)
     note(trace, "create_preview", "Soạn bản xác nhận", f"Gắn {money(amount)} với {shop.name} và chờ khách duyệt.")
     return {
         **context, "status": "match", "message": "Bạn có thể kiểm tra lại thông tin và xác nhận.",
@@ -381,6 +570,12 @@ def confirm(state, data):
         raise RequestError("Bản xem trước đã thay đổi hoặc hết hạn. Hãy kiểm tra lại QR.", 409)
     shop = SHOPS_BY_ID.get(draft["merchantId"])
     invoice = find_invoice(state, draft["order"]) if draft["order"] else None
+    payment_intent = next(
+        (item for item in state.get("paymentIntents", []) if item["id"] == draft.get("intentId")), None,
+    ) if draft.get("intentId") else None
+    case_record = next(
+        (item for item in state.get("cases", []) if payment_intent and item["id"] == payment_intent.get("caseId")), None,
+    )
     if not shop or shop.payee != draft["recipient"] or (
         draft["order"] and (
             not invoice or invoice["status"] != "open" or invoice["shop"] != shop.id
@@ -388,16 +583,30 @@ def confirm(state, data):
         )
     ):
         raise RequestError("Thông tin thu ngân đã thay đổi. Hãy kiểm tra lại giao dịch.", 409)
+    if draft.get("intentId") and (
+        not payment_intent or not case_record or payment_intent["status"] != "active"
+        or payment_intent["expiresAt"] <= time_ns() // 1_000_000
+    ):
+        raise RequestError("Payment Intent đã hết hạn hoặc đã được dùng. Hãy quét lại QR.", 409)
     if len(state["ledger"]) >= 100:
         raise RequestError("Sổ demo đã đầy. Mở phiên demo mới để tiếp tục.", 409)
 
     receipt = {
         "id": f"DQ-{uuid4().hex[:8].upper()}", "draftId": draft_id, "merchant": shop.name,
         "merchantId": shop.id, "recipient": mask(shop.payee), "amount": draft["amount"],
-        "order": draft["order"], "createdAt": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "order": draft["order"], "intentId": draft.get("intentId"),
+        "caseId": case_record["id"] if case_record else None,
+        "createdAt": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
     }
     if invoice:
         invoice["status"] = "paid"
+    if payment_intent:
+        payment_intent["status"] = "consumed"
+    if case_record:
+        now = time_ns() // 1_000_000
+        case_record["status"] = "settled"
+        add_case_event(case_record, "SETTLEMENT_CONFIRMED", "Merchant Trust Terminal",
+                       "Settlement event đã được ghi; merchant có thể hoàn tất đơn mô phỏng.", now)
     state["ledger"].insert(0, receipt)
     state["draft"] = None
     note(trace, "record_once", "Ghi giao dịch mô phỏng",
@@ -419,6 +628,71 @@ def create_invoice(state, data):
     invoice = {"code": code, "shop": shop.id, "amount": amount, "status": "open"}
     state["invoices"].append(invoice)
     return {"invoice": public_invoice(invoice), "payload": demo_payload(shop.payee, amount, code)}
+
+
+def create_payment_intent(state, data):
+    code = normalize_order(data.get("order"))
+    if not code:
+        raise RequestError("Nhập mã hóa đơn để phát hành Payment Intent.")
+    invoice = find_invoice(state, code)
+    if not invoice or invoice["status"] != "open":
+        raise RequestError("Hóa đơn chưa sẵn sàng để phát hành Payment Intent.", 409)
+    shop = SHOPS_BY_ID.get(invoice["shop"])
+    if not shop:
+        raise RequestError("Không tìm thấy hồ sơ quầy.", 409)
+    intents = state.setdefault("paymentIntents", [])
+    cases = state.setdefault("cases", [])
+    now = time_ns() // 1_000_000
+    active = next((item for item in intents
+                   if item["order"] == invoice["code"] and item["status"] in ("active", "held") and item["expiresAt"] > now), None)
+    if active:
+        raise RequestError("Payment Intent đang còn hiệu lực cho hóa đơn này. Hãy dùng QR đã phát hành.", 409)
+    if len(intents) >= 100:
+        raise RequestError("Phiên demo đã có 100 Payment Intent.", 409)
+    if len(cases) >= 100:
+        raise RequestError("Phiên demo đã có 100 case TrustFlow.", 409)
+    intent = {
+        "id": str(uuid4()), "merchantId": shop.id, "recipient": shop.payee,
+        "amount": invoice["amount"], "currency": "704", "order": invoice["code"],
+        "issuedAt": now, "expiresAt": now + TRUSTFLOW_TTL_MS,
+        "nonce": str(uuid4()), "status": "active",
+    }
+    case_record = {
+        "id": f"TF-{uuid4().hex[:8].upper()}", "intentId": intent["id"],
+        "merchantId": shop.id, "order": invoice["code"], "status": "issued",
+        "policy": None, "agentRun": [], "events": [], "createdAt": now, "updatedAt": now,
+    }
+    intent["caseId"] = case_record["id"]
+    intent["signature"] = sign_intent(intent)
+    intents.append(intent)
+    add_case_event(case_record, "INTENT_ISSUED", "Merchant Trust Terminal",
+                   f"Merchant phát hành Payment Intent có hạn dùng cho hóa đơn {invoice['code']}.", now)
+    cases.insert(0, case_record)
+    return {
+        "intent": public_payment_intent(intent),
+        "case": public_case(case_record),
+        "payload": f"{TRUSTFLOW_PREFIX}|{intent['id']}|{intent['signature']}",
+        "title": f"Payment Intent {invoice['code']}",
+    }
+
+
+def review_held_case(state, data):
+    case_id = data.get("caseId")
+    if not isinstance(case_id, str) or not TRUSTFLOW_CASE_ID.fullmatch(case_id) or data.get("decision") != "keep_hold":
+        raise RequestError("Quyết định TrustOps chưa hợp lệ.")
+    record = next((item for item in state.get("cases", []) if item["id"] == case_id), None)
+    if not record:
+        raise RequestError("Không tìm thấy case TrustFlow.", 404)
+    if record["status"] != "held":
+        raise RequestError("Chỉ case đang hold mới có thể được TrustOps duyệt.", 409)
+    now = time_ns() // 1_000_000
+    payment_intent = next((item for item in state.get("paymentIntents", []) if item["id"] == record["intentId"]), None)
+    if payment_intent and payment_intent["status"] == "active":
+        payment_intent["status"] = "held"
+    record["status"] = "reviewed"
+    add_case_event(record, "HOLD_REVIEWED", "TrustOps reviewer",
+                   "Người duyệt giữ Safety Hold. Không có giao dịch nào được giải phóng.", now)
+    return {"case": public_case(record)}
 
 
 def clear_history(state, _data):

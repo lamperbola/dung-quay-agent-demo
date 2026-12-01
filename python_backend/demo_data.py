@@ -3,6 +3,9 @@
 from dataclasses import dataclass
 
 
+TRUSTFLOW_PREFIX = "QTF1"
+
+
 @dataclass(frozen=True)
 class Shop:
     id: str
@@ -131,6 +134,8 @@ def fresh_session():
         "historyCleared": False,
         "draft": None,
         "ledger": [],
+        "paymentIntents": [],
+        "cases": [],
     }
 
 
@@ -149,4 +154,37 @@ def bootstrap(state):
         "historyCleared": state["historyCleared"],
         "receipts": state["ledger"],
         "invoices": [public_invoice(invoice) for invoice in state["invoices"]],
+        "paymentIntents": [public_payment_intent(intent) for intent in state.get("paymentIntents", [])],
+        "cases": [public_case(record) for record in state.get("cases", [])],
+    }
+
+
+def public_payment_intent(intent):
+    return {
+        "id": intent["id"],
+        "payload": f"{TRUSTFLOW_PREFIX}|{intent['id']}|{intent['signature']}",
+        "merchantId": intent["merchantId"],
+        "recipient": f"•••• {intent['recipient'][-4:]}",
+        "amount": intent["amount"],
+        "currency": intent["currency"],
+        "order": intent["order"],
+        "issuedAt": intent["issuedAt"],
+        "expiresAt": intent["expiresAt"],
+        "status": intent["status"],
+        "caseId": intent["caseId"],
+    }
+
+
+def public_case(record):
+    return {
+        "id": record["id"],
+        "intentId": record["intentId"],
+        "merchantId": record["merchantId"],
+        "order": record["order"],
+        "status": record["status"],
+        "policy": record["policy"],
+        "agentRun": record["agentRun"],
+        "events": record["events"],
+        "createdAt": record["createdAt"],
+        "updatedAt": record["updatedAt"],
     }

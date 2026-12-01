@@ -1,10 +1,17 @@
 const MAX_AMOUNT = 10_000_000;
 const DRAFT_TTL = 300_000;
+const TRUSTFLOW_TTL = 300_000;
 const SESSION_TTL = 86_400;
 const COOKIE = "dq_demo";
 const SAFE_ID = /^[A-Z0-9-]{1,24}$/;
 const SESSION_ID = /^[a-f0-9-]{36}$/;
 const PAYEE_ID = /^DEMO-PAYEE-[0-9]{4}$/;
+const TRUSTFLOW_ID = /^[a-f0-9-]{36}$/;
+const TRUSTFLOW_SIGNATURE = /^[0-9a-f]{64}$/;
+const TRUSTFLOW_CASE_ID = /^TF-[A-F0-9]{8}$/;
+const TRUSTFLOW_PREFIX = "QTF1";
+const TRUSTFLOW_POLICY_VERSION = "trustflow-v1";
+const encoder = new TextEncoder();
 
 class RequestError extends Error {
   constructor(message, status = 400) {
@@ -59,12 +66,97 @@ export function freshSession() {
     historyCleared: false,
     draft: null,
     ledger: [],
+    paymentIntents: [],
+    cases: [],
   };
 }
 
 const shopById = (id) => shops.find((shop) => shop.id === id);
 const money = (amount) => new Intl.NumberFormat("vi-VN").format(amount) + " ₫";
 const mask = (id) => "•••• " + id.slice(-4);
+
+function hex(bytes) {
+  return [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function hexBytes(value) {
+  const bytes = new Uint8Array(value.length / 2);
+  for (let index = 0; index < bytes.length; index += 1) bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
+  return bytes;
+}
+
+function trustflowSecret(env) {
+  return typeof env.TRUSTFLOW_HMAC_KEY === "string" && env.TRUSTFLOW_HMAC_KEY.trim()
+    ? env.TRUSTFLOW_HMAC_KEY.trim()
+    : "demo-only-trustflow-signing-key";
+}
+
+function intentMessage(intent) {
+  return [
+    TRUSTFLOW_PREFIX, intent.id, intent.merchantId, intent.recipient, intent.amount,
+    intent.currency, intent.order, intent.issuedAt, intent.expiresAt, intent.nonce,
+  ].join("|");
+}
+
+async function intentKey(env) {
+  return crypto.subtle.importKey(
+    "raw", encoder.encode(trustflowSecret(env)), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"],
+  );
+}
+
+async function signIntent(intent, env) {
+  return hex(await crypto.subtle.sign("HMAC", await intentKey(env), encoder.encode(intentMessage(intent))));
+}
+
+async function validIntentSignature(intent, signature, env) {
+  return TRUSTFLOW_SIGNATURE.test(signature)
+    && crypto.subtle.verify("HMAC", await intentKey(env), hexBytes(signature), encoder.encode(intentMessage(intent)));
+}
+
+function publicIntent(intent) {
+  return {
+    id: intent.id,
+    payload: [TRUSTFLOW_PREFIX, intent.id, intent.signature].join("|"),
+    merchantId: intent.merchantId,
+    recipient: mask(intent.recipient),
+    amount: intent.amount,
+    currency: intent.currency,
+    order: intent.order,
+    issuedAt: intent.issuedAt,
+    expiresAt: intent.expiresAt,
+    status: intent.status,
+    caseId: intent.caseId,
+  };
+}
+
+function publicCase(record) {
+  return {
+    id: record.id,
+    intentId: record.intentId,
+    merchantId: record.merchantId,
+    order: record.order,
+    status: record.status,
+    policy: record.policy,
+    agentRun: record.agentRun,
+    events: record.events,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+function agentRunEntry(agent, source, authority, status, summary, evidenceIds = []) {
+  return { agent, source, authority, status, summary, evidenceIds };
+}
+
+function policyResult(decision, reasonCodes) {
+  return { version: TRUSTFLOW_POLICY_VERSION, decision, reasonCodes };
+}
+
+function addCaseEvent(record, type, actor, message, now) {
+  record.events.unshift({ id: crypto.randomUUID(), type, actor, message, at: now });
+  if (record.events.length > 20) record.events.length = 20;
+  record.updatedAt = now;
+}
 
 function publicShop(shop) {
   const { id, name, category, counter, initials, tone } = shop;
@@ -394,13 +486,23 @@ function readPaymentQr(text) {
 }
 
 function externalScan(qr) {
-  if (typeof qr?.payload === "string") return !qr.payload.startsWith("QDEMO1|");
+  if (typeof qr?.payload === "string") {
+    return !qr.payload.startsWith("QDEMO1|") && !qr.payload.startsWith(TRUSTFLOW_PREFIX + "|");
+  }
   return qr?.kind === "unsupported" || qr?.kind === "undecodable";
 }
 
 export function parseQr(input) {
   if (input?.kind === "undecodable") return { problem: "Chưa đọc được QR trong ảnh. Hãy chụp lại hoặc dùng ảnh rõ hơn." };
   const payload = input?.payload;
+  if (typeof payload === "string" && payload.startsWith(TRUSTFLOW_PREFIX + "|")) {
+    const parts = payload.split("|");
+    const [, intentId, signature] = parts;
+    if (parts.length !== 3 || !TRUSTFLOW_ID.test(intentId || "") || !TRUSTFLOW_SIGNATURE.test(signature || "")) {
+      return { problem: "Cấu trúc Payment Intent QR chưa hợp lệ." };
+    }
+    return { kind: "TRUSTFLOW", intentId, signature };
+  }
   if (externalScan(input)) {
     if (input.kind === "unsupported" && !payload) return { problem: "Chưa hỗ trợ định dạng QR này." };
     try {
@@ -431,7 +533,122 @@ function field(label, expected, observed, status) {
   return { label, expected, observed, status };
 }
 
-function checkQr(state, input, now, locationChoice) {
+function createPreview(state, shop, invoice, amount, now, intentId = null) {
+  const draft = {
+    id: crypto.randomUUID(),
+    merchantId: shop.id,
+    recipient: shop.payee,
+    amount,
+    amountSource: invoice ? "Hóa đơn " + invoice.code : "Khách chọn hoặc nhập",
+    order: invoice?.code ?? null,
+    expiresAt: now + DRAFT_TTL,
+  };
+  if (intentId) draft.intentId = intentId;
+  state.draft = draft;
+  return draft;
+}
+
+async function checkPaymentIntent(state, context, intent, qr, trace, now, env) {
+  const agentRun = [agentRunEntry(
+    "QR Forensics Agent", "QR DATA", "read-only", "passed",
+    "Đọc được Payment Intent QR có chữ ký.", ["qr.intent"],
+  )];
+  const paymentIntents = state.paymentIntents ?? [];
+  const paymentIntent = paymentIntents.find((candidate) => candidate.id === qr.intentId);
+  const caseRecord = paymentIntent && (state.cases ?? []).find((candidate) => candidate.id === paymentIntent.caseId);
+  const reasons = [];
+  if (!paymentIntent) reasons.push("INTENT_NOT_FOUND");
+  if (paymentIntent && !caseRecord) reasons.push("CASE_NOT_FOUND");
+  if (paymentIntent && !(await validIntentSignature(paymentIntent, qr.signature, env))) reasons.push("INTENT_SIGNATURE_INVALID");
+  if (paymentIntent?.status === "held") reasons.push("INTENT_HELD");
+  else if (paymentIntent && paymentIntent.status !== "active") reasons.push("INTENT_NOT_ACTIVE");
+  if (caseRecord?.status === "reviewed") reasons.push("CASE_REVIEWED_KEEP_HOLD");
+  if (paymentIntent && paymentIntent.expiresAt <= now) reasons.push("INTENT_EXPIRED");
+  if (!intent.invoice) reasons.push("INVOICE_REQUIRED");
+  if (paymentIntent && intent.invoice && (
+    paymentIntent.merchantId !== intent.shop.id
+    || paymentIntent.recipient !== intent.shop.payee
+    || paymentIntent.order !== intent.invoice.code
+    || paymentIntent.amount !== intent.invoice.amount
+    || paymentIntent.currency !== "704"
+  )) reasons.push("INTENT_MISMATCH");
+
+  const intentStatus = reasons.length ? "blocked" : "passed";
+  const intentSummary = reasons.length
+    ? "Payment Intent chưa đủ căn cứ để xác minh: " + reasons.join(", ") + "."
+    : "Merchant, người nhận, hóa đơn và số tiền đều khớp Payment Intent.";
+  agentRun.push(agentRunEntry(
+    "Payment Intent Agent", "TRUST REGISTRY", "read-only", intentStatus, intentSummary,
+    ["invoice", "merchant.profile", "payment-intent:" + qr.intentId],
+  ));
+
+  const decision = reasons.length ? "HOLD" : "ALLOW";
+  const policy = policyResult(decision, reasons);
+  agentRun.push(agentRunEntry(
+    "Policy Guardian", "POLICY RULE", "can-hold-never-release", decision === "ALLOW" ? "passed" : "held",
+    decision === "ALLOW" ? "Cho phép tạo bản xem trước; khách vẫn là người xác nhận." : "Tạm dừng an toàn; AI không thể tự giải phóng giao dịch.",
+    reasons.map((reason) => "rule:" + reason),
+  ));
+  addTrace(trace, "payment_intent", "Kiểm chứng Payment Intent", intentSummary);
+  addTrace(trace, "policy_guardian", "Policy Guardian", decision === "ALLOW"
+    ? "ALLOW: đủ căn cứ để tạo bản xem trước, chưa có tiền nào được chuyển."
+    : "HOLD: không tạo bản xem trước; cần xác minh hoặc hành động của con người.");
+  if (caseRecord) {
+    const reviewedHold = caseRecord.status === "reviewed";
+    caseRecord.policy = policy;
+    caseRecord.agentRun = agentRun;
+    if (reviewedHold) {
+      addCaseEvent(caseRecord, "POST_REVIEW_RETRY_BLOCKED", "Payment Orchestrator",
+        "Payment Intent vẫn bị giữ theo quyết định TrustOps; không tạo bản xem trước mới.", now);
+    } else {
+      caseRecord.status = decision === "ALLOW" ? "allowed" : "held";
+      addCaseEvent(
+        caseRecord, decision === "ALLOW" ? "PAYMENT_INTENT_ALLOWED" : "PAYMENT_INTENT_HELD",
+        "Payment Orchestrator", decision === "ALLOW"
+          ? "Các specialist agents đồng thuận cho phép tạo bản xem trước."
+          : "Policy Guardian giữ giao dịch trước khi tiền có thể đi.", now,
+      );
+    }
+  }
+
+  const fields = [
+    field("Payment Intent", intent.invoice ? "Hóa đơn " + intent.invoice.code : "Cần hóa đơn", paymentIntent ? "Đã tìm thấy" : "Không tìm thấy", paymentIntent && intent.invoice ? "match" : "pending"),
+  ];
+  if (paymentIntent && intent.invoice) {
+    fields.push(
+      field("Người nhận", mask(intent.shop.payee), mask(paymentIntent.recipient), paymentIntent.recipient === intent.shop.payee ? "match" : "mismatch"),
+      field("Số tiền", money(intent.invoice.amount), money(paymentIntent.amount), paymentIntent.amount === intent.invoice.amount ? "match" : "mismatch"),
+    );
+  }
+  if (decision !== "ALLOW") {
+    return {
+      ...context,
+      status: "needs_review",
+      message: "Tạm dừng an toàn: " + (reasons.length ? reasons.join(", ") : "chưa đủ căn cứ"),
+      fields,
+      policy,
+      agentRun,
+      case: caseRecord ? publicCase(caseRecord) : null,
+      trace,
+    };
+  }
+
+  const draft = createPreview(state, intent.shop, intent.invoice, intent.invoice.amount, now, paymentIntent.id);
+  addTrace(trace, "create_preview", "Soạn bản xác nhận", "Gắn " + money(draft.amount) + " với Payment Intent " + paymentIntent.id.slice(0, 8) + ".");
+  return {
+    ...context,
+    status: "match",
+    message: "Payment Intent đã được xác minh. Bạn có thể kiểm tra lại và xác nhận.",
+    fields,
+    policy,
+    agentRun,
+    case: publicCase(caseRecord),
+    preview: { ...draft, merchant: intent.shop.name, recipient: mask(draft.recipient) },
+    trace,
+  };
+}
+
+async function checkQr(state, input, now, locationChoice, env) {
   const trace = [];
   if (externalScan(input.qr)) {
     const { paymentQr, problem } = parseQr(input.qr);
@@ -460,10 +677,13 @@ function checkQr(state, input, now, locationChoice) {
     ? { payload: demoPayload({ payee: intent.shop.payee }) }
     : input.qr;
   const qr = parseQr(qrInput);
-  addTrace(trace, "parse_qr", "Đọc và kiểm tra QR", qr.problem || (qr.kind === "STATIC" ? "Đọc được QR tĩnh, CRC hợp lệ." : "Đọc được QR hóa đơn, CRC hợp lệ."));
+  addTrace(trace, "parse_qr", "Đọc và kiểm tra QR", qr.problem || (qr.kind === "TRUSTFLOW"
+    ? "Đọc được Payment Intent QR có chữ ký."
+    : qr.kind === "STATIC" ? "Đọc được QR tĩnh, CRC hợp lệ." : "Đọc được QR hóa đơn, CRC hợp lệ."));
   if (qr.problem) {
     return { ...context, status: "needs_review", message: qr.problem, fields: [], trace };
   }
+  if (qr.kind === "TRUSTFLOW") return checkPaymentIntent(state, context, intent, qr, trace, now, env);
 
   const expectedPayee = intent.shop.payee;
   const fields = [
@@ -501,17 +721,7 @@ function checkQr(state, input, now, locationChoice) {
   }
 
   const amount = intent.invoice?.amount ?? amountValue(input.amount);
-  const amountSource = intent.invoice ? "Hóa đơn " + intent.invoice.code : "Khách chọn hoặc nhập";
-  const draft = {
-    id: crypto.randomUUID(),
-    merchantId: intent.shop.id,
-    recipient: intent.shop.payee,
-    amount,
-    amountSource,
-    order: intent.invoice?.code ?? null,
-    expiresAt: now + DRAFT_TTL,
-  };
-  state.draft = draft;
+  const draft = createPreview(state, intent.shop, intent.invoice, amount, now);
   addTrace(trace, "create_preview", "Soạn bản xác nhận", "Gắn " + money(amount) + " với " + intent.shop.name + " và chờ khách duyệt.");
   return {
     ...context, status: "match", message: "Bạn có thể kiểm tra lại thông tin và xác nhận.",
@@ -533,8 +743,13 @@ function confirm(state, input, now) {
   }
   const shop = shopById(draft.merchantId);
   const invoice = draft.order ? state.invoices.find((item) => item.code === draft.order) : null;
+  const paymentIntent = draft.intentId ? (state.paymentIntents ?? []).find((item) => item.id === draft.intentId) : null;
+  const caseRecord = paymentIntent && (state.cases ?? []).find((item) => item.id === paymentIntent.caseId);
   if (shop?.payee !== draft.recipient || (draft.order && (!invoice || invoice.status !== "open" || invoice.shop !== shop.id || invoice.amount !== draft.amount))) {
     throw new RequestError("Thông tin thu ngân đã thay đổi. Hãy kiểm tra lại giao dịch.", 409);
+  }
+  if (draft.intentId && (!paymentIntent || !caseRecord || paymentIntent.status !== "active" || paymentIntent.expiresAt <= now)) {
+    throw new RequestError("Payment Intent đã hết hạn hoặc đã được dùng. Hãy quét lại QR.", 409);
   }
   if (state.ledger.length >= 100) {
     throw new RequestError("Sổ demo đã đầy. Mở phiên demo mới để tiếp tục.", 409);
@@ -547,9 +762,17 @@ function confirm(state, input, now) {
     recipient: mask(draft.recipient),
     amount: draft.amount,
     order: draft.order,
+    intentId: draft.intentId ?? null,
+    caseId: caseRecord?.id ?? null,
     createdAt: new Date(now).toISOString(),
   };
   if (invoice) invoice.status = "paid";
+  if (paymentIntent) paymentIntent.status = "consumed";
+  if (caseRecord) {
+    caseRecord.status = "settled";
+    addCaseEvent(caseRecord, "SETTLEMENT_CONFIRMED", "Merchant Trust Terminal",
+      "Settlement event đã được ghi; merchant có thể hoàn tất đơn mô phỏng.", now);
+  }
   state.ledger.unshift(receipt);
   state.draft = null;
   return { receipt, replayed: false, trace: [{ tool: "record_once", title: "Ghi giao dịch mô phỏng", message: "Đã ghi " + receipt.id + " với số tiền " + money(receipt.amount) + "." }] };
@@ -578,6 +801,78 @@ function sampleQr(state, params) {
   }
   const title = { invoice: "QR hóa đơn " + code, "wrong-payee": "QR lệch người nhận mẫu", "wrong-amount": "QR lệch số tiền mẫu" }[kind];
   return { payload, title };
+}
+
+async function issuePaymentIntent(state, input, now, env) {
+  const code = normalizeOrder(input.order);
+  if (!code) throw new RequestError("Nhập mã hóa đơn để phát hành Payment Intent.");
+  const invoice = state.invoices.find((item) => item.code === code);
+  if (!invoice || invoice.status !== "open") {
+    throw new RequestError("Hóa đơn chưa sẵn sàng để phát hành Payment Intent.", 409);
+  }
+  const shop = shopById(invoice.shop);
+  if (!shop) throw new RequestError("Không tìm thấy hồ sơ quầy.", 409);
+  const intents = state.paymentIntents ?? (state.paymentIntents = []);
+  const cases = state.cases ?? (state.cases = []);
+  const active = intents.find((item) => item.order === invoice.code && ["active", "held"].includes(item.status) && item.expiresAt > now);
+  if (active) {
+    throw new RequestError("Payment Intent đang còn hiệu lực cho hóa đơn này. Hãy dùng QR đã phát hành.", 409);
+  }
+  if (intents.length >= 100) throw new RequestError("Phiên demo đã có 100 Payment Intent.", 409);
+  if (cases.length >= 100) throw new RequestError("Phiên demo đã có 100 case TrustFlow.", 409);
+  const intent = {
+    id: crypto.randomUUID(),
+    merchantId: shop.id,
+    recipient: shop.payee,
+    amount: invoice.amount,
+    currency: "704",
+    order: invoice.code,
+    issuedAt: now,
+    expiresAt: now + TRUSTFLOW_TTL,
+    nonce: crypto.randomUUID(),
+    status: "active",
+  };
+  const caseRecord = {
+    id: "TF-" + crypto.randomUUID().slice(0, 8).toUpperCase(),
+    intentId: intent.id,
+    merchantId: shop.id,
+    order: invoice.code,
+    status: "issued",
+    policy: null,
+    agentRun: [],
+    events: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+  intent.caseId = caseRecord.id;
+  intent.signature = await signIntent(intent, env);
+  intents.push(intent);
+  addCaseEvent(caseRecord, "INTENT_ISSUED", "Merchant Trust Terminal",
+    "Merchant phát hành Payment Intent có hạn dùng cho hóa đơn " + invoice.code + ".", now);
+  cases.unshift(caseRecord);
+  return {
+    intent: publicIntent(intent),
+    case: publicCase(caseRecord),
+    payload: [TRUSTFLOW_PREFIX, intent.id, intent.signature].join("|"),
+    title: "Payment Intent " + invoice.code,
+  };
+}
+
+function reviewHeldCase(state, input, now) {
+  if (!TRUSTFLOW_CASE_ID.test(input.caseId ?? "") || input.decision !== "keep_hold") {
+    throw new RequestError("Quyết định TrustOps chưa hợp lệ.");
+  }
+  const record = (state.cases ?? []).find((item) => item.id === input.caseId);
+  if (!record) throw new RequestError("Không tìm thấy case TrustFlow.", 404);
+  if (record.status !== "held") {
+    throw new RequestError("Chỉ case đang hold mới có thể được TrustOps duyệt.", 409);
+  }
+  const intent = (state.paymentIntents ?? []).find((item) => item.id === record.intentId);
+  if (intent?.status === "active") intent.status = "held";
+  record.status = "reviewed";
+  addCaseEvent(record, "HOLD_REVIEWED", "TrustOps reviewer",
+    "Người duyệt giữ Safety Hold. Không có giao dịch nào được giải phóng.", now);
+  return { case: publicCase(record) };
 }
 
 export function memoryStore() {
@@ -622,7 +917,7 @@ function d1Store(db) {
 async function transact(store, session, update) {
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const { revision, state } = await store.read(session);
-    const result = update(state);
+    const result = await update(state);
     if (await store.write(session, revision, state)) return result;
   }
   throw new RequestError("Có thao tác đồng thời. Thử lại sau khi thao tác đó hoàn tất.", 409);
@@ -686,6 +981,8 @@ function sessionOverview(state) {
     historyCleared: state.historyCleared,
     receipts: state.ledger,
     invoices: state.invoices.map(publicInvoice),
+    paymentIntents: (state.paymentIntents ?? []).map(publicIntent),
+    cases: (state.cases ?? []).map(publicCase),
   };
 }
 
@@ -720,7 +1017,7 @@ export async function handle(request, store, assets, env = {}) {
       ? await geminiLocationChoice(input, env) : null;
     const now = Date.now();
 
-    const result = await transact(store, session, (state) => {
+    const result = await transact(store, session, async (state) => {
       switch (route) {
         case "/api/agent/suggest": {
           const trace = [];
@@ -730,7 +1027,7 @@ export async function handle(request, store, assets, env = {}) {
         }
         case "/api/agent/check":
           state.draft = null;
-          return checkQr(state, input, now, locationChoice);
+          return checkQr(state, input, now, locationChoice, env);
         case "/api/agent/confirm":
           return confirm(state, input, now);
         case "/api/cashier/invoices": {
@@ -743,6 +1040,10 @@ export async function handle(request, store, assets, env = {}) {
           state.invoices.push(invoice);
           return { invoice: publicInvoice(invoice), payload: demoPayload({ payee: shop.payee, amount, order: code }) };
         }
+        case "/api/cashier/intents":
+          return issuePaymentIntent(state, input, now, env);
+        case "/api/ops/cases/decision":
+          return reviewHeldCase(state, input, now);
         case "/api/privacy/history":
           state.historyCleared = true;
           state.draft = null;

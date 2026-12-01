@@ -1,0 +1,17 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+
+test("exposes merchant-issued intents and an auditable TrustOps surface", () => {
+  assert.match(app, /function paymentIntentCard\(/);
+  assert.match(app, /function trustops\(/);
+  assert.match(app, /const page = \{ checkout, cashier, trustops, ledger \}\[state\.page\]/);
+  assert.match(app, /data-action="issue-intent"/);
+  assert.match(app, /data-action="open-intent"/);
+  assert.match(app, /data-action="review-case"/);
+  assert.match(app, /receipt\.intentId \|\| state\.scenarioId === "replay"/);
+  assert.match(app, /Policy Guardian/);
+  assert.match(app, /Settlement event mô phỏng/);
+});

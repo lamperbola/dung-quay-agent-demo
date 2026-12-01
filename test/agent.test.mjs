@@ -213,3 +213,99 @@ test("Parses real VietQR, EMVCo MPM, and MoMo QR payloads and compares invoice a
   assert.equal(momoMismatch.status, "mismatch");
   assert.equal(momoMismatch.fields[0].status, "mismatch");
 });
+
+test("Issues a signed payment intent that the multi-agent workflow can allow", async () => {
+  const call = client();
+  await call("bootstrap");
+
+  const issued = await call("cashier/intents", { order: "A-4901" });
+  assert.match(issued.payload, /^QTF1\|/);
+  assert.equal(issued.intent.order, "A-4901");
+  assert.equal(issued.intent.status, "active");
+  assert.equal((await call("bootstrap")).paymentIntents[0].payload, issued.payload);
+
+  const checked = await call("agent/check", {
+    order: "A-4901",
+    qr: payload(issued),
+  });
+  assert.equal(checked.status, "match");
+  assert.equal(checked.preview.intentId, issued.intent.id);
+  assert.equal(checked.policy.decision, "ALLOW");
+  assert.match(checked.case.id, /^TF-/);
+  assert.deepEqual(checked.agentRun.map(({ agent }) => agent), [
+    "QR Forensics Agent",
+    "Payment Intent Agent",
+    "Policy Guardian",
+  ]);
+  assert.equal((await call("bootstrap")).cases[0].status, "allowed");
+});
+
+test("Prevents overlapping active payment intents for one invoice", async () => {
+  const call = client();
+  await call("bootstrap");
+  await call("cashier/intents", { order: "A-4901" });
+  const duplicate = await call("cashier/intents", { order: "A-4901" }, 409);
+  assert.match(duplicate.error, /Payment Intent đang còn hiệu lực/);
+  const state = await call("bootstrap");
+  assert.equal(state.paymentIntents.length, 1);
+  assert.equal(state.cases[0].status, "issued");
+});
+
+test("Holds a tampered payment intent and records a human hold decision", async () => {
+  const call = client();
+  await call("bootstrap");
+  const issued = await call("cashier/intents", { order: "A-4901" });
+  const tampered = issued.payload.slice(0, -1) + (issued.payload.endsWith("a") ? "b" : "a");
+
+  const held = await call("agent/check", {
+    order: "A-4901",
+    qr: { kind: "payload", payload: tampered },
+  });
+  assert.equal(held.status, "needs_review");
+  assert.equal(held.preview, undefined);
+  assert.equal(held.policy.decision, "HOLD");
+  assert.ok(held.policy.reasonCodes.includes("INTENT_SIGNATURE_INVALID"));
+  assert.equal(held.case.status, "held");
+
+  const reviewed = await call("ops/cases/decision", { caseId: held.case.id, decision: "keep_hold" });
+  assert.equal(reviewed.case.status, "reviewed");
+  assert.equal(reviewed.case.events[0].type, "HOLD_REVIEWED");
+});
+
+test("Keeps a human-reviewed safety hold closed to the original signed intent", async () => {
+  const call = client();
+  await call("bootstrap");
+  const issued = await call("cashier/intents", { order: "A-4901" });
+  const tampered = issued.payload.slice(0, -1) + (issued.payload.endsWith("a") ? "b" : "a");
+  const held = await call("agent/check", { order: "A-4901", qr: { kind: "payload", payload: tampered } });
+  await call("ops/cases/decision", { caseId: held.case.id, decision: "keep_hold" });
+
+  const retried = await call("agent/check", { order: "A-4901", qr: payload(issued) });
+  assert.equal(retried.status, "needs_review");
+  assert.equal(retried.preview, undefined);
+  assert.equal(retried.policy.decision, "HOLD");
+  assert.ok(retried.policy.reasonCodes.includes("CASE_REVIEWED_KEEP_HOLD"));
+  assert.equal(retried.case.status, "reviewed");
+  await call("cashier/intents", { order: "A-4901" }, 409);
+});
+
+test("Settles an allowed payment intent exactly once and updates its shared case", async () => {
+  const call = client();
+  await call("bootstrap");
+  const issued = await call("cashier/intents", { order: "A-4901" });
+  const checked = await call("agent/check", {
+    order: "A-4901",
+    qr: payload(issued),
+  });
+
+  const first = await call("agent/confirm", { confirmed: true, draft: checked.preview.id });
+  const second = await call("agent/confirm", { confirmed: true, draft: checked.preview.id });
+  assert.equal(first.replayed, false);
+  assert.equal(second.replayed, true);
+  assert.equal(first.receipt.caseId, issued.case.id);
+
+  const state = await call("bootstrap");
+  assert.equal(state.paymentIntents[0].status, "consumed");
+  assert.equal(state.cases[0].status, "settled");
+  assert.equal(state.cases[0].events[0].type, "SETTLEMENT_CONFIRMED");
+});

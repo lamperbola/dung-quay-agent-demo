@@ -251,3 +251,86 @@ class PythonApiTest(TestCase):
         ) as connect:
             self.call("agent/check", {"location": "near-com", "qr": {"kind": "payload", "payload": momo_vietqr}})
             self.assertEqual(connect.call_count, 0)
+
+    def test_issues_signed_payment_intent_that_the_multi_agent_workflow_can_allow(self):
+        issued = self.call("cashier/intents", {"order": "A-4901"})
+        self.assertTrue(issued["payload"].startswith("QTF1|"))
+        self.assertEqual(issued["intent"]["order"], "A-4901")
+        self.assertEqual(issued["intent"]["status"], "active")
+        self.assertEqual(self.call("bootstrap")["paymentIntents"][0]["payload"], issued["payload"])
+
+        checked = self.call("agent/check", {
+            "order": "A-4901",
+            "qr": {"kind": "payload", "payload": issued["payload"]},
+        })
+        self.assertEqual(checked["status"], "match")
+        self.assertEqual(checked["preview"]["intentId"], issued["intent"]["id"])
+        self.assertEqual(checked["policy"]["decision"], "ALLOW")
+        self.assertRegex(checked["case"]["id"], r"^TF-")
+        self.assertEqual([item["agent"] for item in checked["agentRun"]], [
+            "QR Forensics Agent",
+            "Payment Intent Agent",
+            "Policy Guardian",
+        ])
+        self.assertEqual(self.call("bootstrap")["cases"][0]["status"], "allowed")
+
+    def test_prevents_overlapping_active_payment_intents_for_one_invoice(self):
+        self.call("cashier/intents", {"order": "A-4901"})
+        duplicate, _ = self.request("cashier/intents", {"order": "A-4901"}, status=409)
+        self.assertIn("Payment Intent đang còn hiệu lực", duplicate["error"])
+        state = self.call("bootstrap")
+        self.assertEqual(len(state["paymentIntents"]), 1)
+        self.assertEqual(state["cases"][0]["status"], "issued")
+
+    def test_holds_tampered_payment_intent_and_records_human_hold_decision(self):
+        issued = self.call("cashier/intents", {"order": "A-4901"})
+        tampered = issued["payload"][:-1] + ("b" if issued["payload"].endswith("a") else "a")
+
+        held = self.call("agent/check", {
+            "order": "A-4901", "qr": {"kind": "payload", "payload": tampered},
+        })
+        self.assertEqual(held["status"], "needs_review")
+        self.assertNotIn("preview", held)
+        self.assertEqual(held["policy"]["decision"], "HOLD")
+        self.assertIn("INTENT_SIGNATURE_INVALID", held["policy"]["reasonCodes"])
+        self.assertEqual(held["case"]["status"], "held")
+
+        reviewed = self.call("ops/cases/decision", {"caseId": held["case"]["id"], "decision": "keep_hold"})
+        self.assertEqual(reviewed["case"]["status"], "reviewed")
+        self.assertEqual(reviewed["case"]["events"][0]["type"], "HOLD_REVIEWED")
+
+    def test_keeps_human_reviewed_safety_hold_closed_to_original_signed_intent(self):
+        issued = self.call("cashier/intents", {"order": "A-4901"})
+        tampered = issued["payload"][:-1] + ("b" if issued["payload"].endswith("a") else "a")
+        held = self.call("agent/check", {
+            "order": "A-4901", "qr": {"kind": "payload", "payload": tampered},
+        })
+        self.call("ops/cases/decision", {"caseId": held["case"]["id"], "decision": "keep_hold"})
+
+        retried = self.call("agent/check", {
+            "order": "A-4901", "qr": {"kind": "payload", "payload": issued["payload"]},
+        })
+        self.assertEqual(retried["status"], "needs_review")
+        self.assertNotIn("preview", retried)
+        self.assertEqual(retried["policy"]["decision"], "HOLD")
+        self.assertIn("CASE_REVIEWED_KEEP_HOLD", retried["policy"]["reasonCodes"])
+        self.assertEqual(retried["case"]["status"], "reviewed")
+        duplicate, _ = self.request("cashier/intents", {"order": "A-4901"}, status=409)
+        self.assertIn("Payment Intent đang còn hiệu lực", duplicate["error"])
+
+    def test_settles_allowed_payment_intent_once_and_updates_shared_case(self):
+        issued = self.call("cashier/intents", {"order": "A-4901"})
+        checked = self.call("agent/check", {
+            "order": "A-4901", "qr": {"kind": "payload", "payload": issued["payload"]},
+        })
+
+        first = self.call("agent/confirm", {"confirmed": True, "draft": checked["preview"]["id"]})
+        second = self.call("agent/confirm", {"confirmed": True, "draft": checked["preview"]["id"]})
+        self.assertFalse(first["replayed"])
+        self.assertTrue(second["replayed"])
+        self.assertEqual(first["receipt"]["caseId"], issued["case"]["id"])
+
+        state = self.call("bootstrap")
+        self.assertEqual(state["paymentIntents"][0]["status"], "consumed")
+        self.assertEqual(state["cases"][0]["status"], "settled")
+        self.assertEqual(state["cases"][0]["events"][0]["type"], "SETTLEMENT_CONFIRMED")

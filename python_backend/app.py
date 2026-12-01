@@ -13,7 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from .agent import (
-    SESSION_ID, RequestError, check_qr, clear_history, confirm, create_invoice, external_scan, sample_qr, suggest,
+    SESSION_ID, RequestError, check_qr, clear_history, confirm, create_invoice, create_payment_intent,
+    external_scan, review_held_case, sample_qr, suggest,
 )
 from .demo_data import bootstrap, fresh_session
 from .gemini import DEFAULT_MODEL, location_choice
@@ -28,6 +29,8 @@ POST_ROUTES = {
     "/api/agent/check": check_qr,
     "/api/agent/confirm": confirm,
     "/api/cashier/invoices": create_invoice,
+    "/api/cashier/intents": create_payment_intent,
+    "/api/ops/cases/decision": review_held_case,
     "/api/privacy/history": clear_history,
 }
 HEADERS = {
