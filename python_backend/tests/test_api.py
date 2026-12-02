@@ -334,3 +334,57 @@ class PythonApiTest(TestCase):
         self.assertEqual(state["paymentIntents"][0]["status"], "consumed")
         self.assertEqual(state["cases"][0]["status"], "settled")
         self.assertEqual(state["cases"][0]["events"][0]["type"], "SETTLEMENT_CONFIRMED")
+
+    def test_grouped_demo_scenarios_cover_external_qr_and_signed_mismatches(self):
+        boot = self.call("bootstrap")
+        scenarios = {item["id"]: item for item in boot["scenarios"]}
+        self.assertEqual(len(scenarios), 16)
+        for scenario_id in (
+            "no-location", "missing-slip", "wrong-slip", "damaged-qr",
+            "bank-amount", "momo-mismatch", "signed-order", "signed-other", "tampered-intent",
+        ):
+            self.assertIn(scenario_id, scenarios)
+            self.assertTrue(scenarios[scenario_id]["group"])
+
+        momo = scenarios["momo-mismatch"]
+        momo_check = self.call("agent/check", {
+            "order": momo["order"],
+            "qr": {"kind": "payload", "payload": momo["sampleText"]},
+        })
+        self.assertEqual(momo_check["status"], "mismatch")
+        self.assertEqual(momo_check["paymentQr"]["format"], "MoMo cá nhân (2|99)")
+        self.assertEqual(momo_check["fields"][0]["status"], "mismatch")
+        self.assertEqual([item["tool"] for item in momo_check["trace"]], ["parse_qr", "compare_evidence"])
+
+        bank = scenarios["bank-amount"]
+        bank_check = self.call("agent/check", {
+            "order": bank["order"],
+            "qr": {"kind": "payload", "payload": bank["sampleText"]},
+        })
+        self.assertEqual(bank_check["status"], "needs_review")
+        self.assertEqual(bank_check["fields"][0]["status"], "match")
+        self.assertEqual([item["tool"] for item in bank_check["trace"]], ["parse_qr", "compare_evidence", "request_review"])
+
+        signed_other = scenarios["signed-other"]
+        issued = self.call("cashier/intents", {"order": signed_other["intentOrder"]})
+        held = self.call("agent/check", {
+            "order": signed_other["order"],
+            "qr": {"kind": "payload", "payload": issued["payload"]},
+        })
+        self.assertEqual(held["policy"]["decision"], "HOLD")
+        self.assertIn("INTENT_MISMATCH", held["policy"]["reasonCodes"])
+        by_label = {item["label"]: item["status"] for item in held["fields"]}
+        self.assertEqual(by_label["Payment Intent"], "mismatch")
+        self.assertEqual(by_label["Chữ ký QR"], "match")
+
+        tampered = scenarios["tampered-intent"]
+        issued_tampered = self.call("cashier/intents", {"order": tampered["intentOrder"]})
+        bad_payload = issued_tampered["payload"][:-1] + ("1" if issued_tampered["payload"].endswith("0") else "0")
+        held_tampered = self.call("agent/check", {
+            "order": tampered["order"],
+            "qr": {"kind": "payload", "payload": bad_payload},
+        })
+        self.assertEqual(held_tampered["policy"]["decision"], "HOLD")
+        self.assertIn("INTENT_SIGNATURE_INVALID", held_tampered["policy"]["reasonCodes"])
+        by_label_tampered = {item["label"]: item["status"] for item in held_tampered["fields"]}
+        self.assertEqual(by_label_tampered["Chữ ký QR"], "mismatch")

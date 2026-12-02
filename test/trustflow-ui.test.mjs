@@ -14,4 +14,10 @@ test("exposes merchant-issued intents and an auditable TrustOps surface", () => 
   assert.match(app, /receipt\.intentId \|\| state\.scenarioId === "replay"/);
   assert.match(app, /Policy Guardian/);
   assert.match(app, /Settlement event mô phỏng/);
+  assert.match(app, /function agentDecision\(/);
+  assert.match(app, /function agentPipeline\(/);
+  assert.match(app, /function traceTone\(/);
+  assert.match(app, /class="tool-badge"/);
+  assert.match(app, /data-action="load-scenario-intent"/);
+  assert.match(app, /tamperSignature/);
 });

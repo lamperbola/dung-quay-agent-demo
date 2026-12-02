@@ -309,3 +309,58 @@ test("Settles an allowed payment intent exactly once and updates its shared case
   assert.equal(state.cases[0].status, "settled");
   assert.equal(state.cases[0].events[0].type, "SETTLEMENT_CONFIRMED");
 });
+
+test("Exposes all grouped demo scenarios and verifies key new flows end to end", async () => {
+  const call = client();
+  const boot = await call("bootstrap");
+  const byId = new Map(boot.scenarios.map((item) => [item.id, item]));
+  assert.equal(boot.scenarios.length, 16);
+  for (const id of [
+    "no-location", "missing-slip", "wrong-slip", "damaged-qr",
+    "bank-amount", "momo-mismatch", "signed-order", "signed-other", "tampered-intent",
+  ]) {
+    assert.ok(byId.has(id), `missing scenario ${id}`);
+    assert.ok(byId.get(id).group, `missing group for ${id}`);
+  }
+
+  const momo = byId.get("momo-mismatch");
+  const momoCheck = await call("agent/check", {
+    order: momo.order,
+    qr: { kind: "payload", payload: momo.sampleText },
+  });
+  assert.equal(momoCheck.status, "mismatch");
+  assert.equal(momoCheck.paymentQr.format, "MoMo cá nhân (2|99)");
+  assert.equal(momoCheck.fields[0].status, "mismatch");
+  assert.deepEqual(momoCheck.trace.map((item) => item.tool), ["parse_qr", "compare_evidence"]);
+
+  const bank = byId.get("bank-amount");
+  const bankCheck = await call("agent/check", {
+    order: bank.order,
+    qr: { kind: "payload", payload: bank.sampleText },
+  });
+  assert.equal(bankCheck.status, "needs_review");
+  assert.equal(bankCheck.fields[0].status, "match");
+  assert.deepEqual(bankCheck.trace.map((item) => item.tool), ["parse_qr", "compare_evidence", "request_review"]);
+
+  const signedOther = byId.get("signed-other");
+  const issuedOther = await call("cashier/intents", { order: signedOther.intentOrder });
+  const heldOther = await call("agent/check", {
+    order: signedOther.order,
+    qr: payload(issuedOther),
+  });
+  assert.equal(heldOther.policy.decision, "HOLD");
+  assert.ok(heldOther.policy.reasonCodes.includes("INTENT_MISMATCH"));
+  assert.equal(heldOther.fields.find((item) => item.label === "Payment Intent")?.status, "mismatch");
+  assert.equal(heldOther.fields.find((item) => item.label === "Chữ ký QR")?.status, "match");
+
+  const tamperedScenario = byId.get("tampered-intent");
+  const issuedTampered = await call("cashier/intents", { order: tamperedScenario.intentOrder });
+  const badPayload = issuedTampered.payload.slice(0, -1) + (issuedTampered.payload.endsWith("0") ? "1" : "0");
+  const heldTampered = await call("agent/check", {
+    order: tamperedScenario.order,
+    qr: { kind: "payload", payload: badPayload },
+  });
+  assert.equal(heldTampered.policy.decision, "HOLD");
+  assert.ok(heldTampered.policy.reasonCodes.includes("INTENT_SIGNATURE_INVALID"));
+  assert.equal(heldTampered.fields.find((item) => item.label === "Chữ ký QR")?.status, "mismatch");
+});

@@ -366,7 +366,8 @@ def check_payment_intent(state, context, intent, qr, trace):
         reasons.append("INTENT_NOT_FOUND")
     if payment_intent and not case_record:
         reasons.append("CASE_NOT_FOUND")
-    if payment_intent and not valid_intent_signature(payment_intent, qr.signature):
+    signature_valid = bool(payment_intent and valid_intent_signature(payment_intent, qr.signature))
+    if payment_intent and not signature_valid:
         reasons.append("INTENT_SIGNATURE_INVALID")
     if payment_intent and payment_intent["status"] == "held":
         reasons.append("INTENT_HELD")
@@ -428,9 +429,15 @@ def check_payment_intent(state, context, intent, qr, trace):
 
     fields = [field(
         "Payment Intent", f"Hóa đơn {intent.invoice['code']}" if intent.invoice else "Cần hóa đơn",
-        "Đã tìm thấy" if payment_intent else "Không tìm thấy",
-        "match" if payment_intent and intent.invoice else "pending",
+        f"Hóa đơn {payment_intent['order']}" if payment_intent else "Không tìm thấy",
+        ("match" if payment_intent["order"] == intent.invoice["code"] else "mismatch")
+        if payment_intent and intent.invoice else "pending",
     )]
+    if payment_intent:
+        fields.append(field(
+            "Chữ ký QR", "Chữ ký HMAC hợp lệ", "Hợp lệ" if signature_valid else "Không hợp lệ",
+            "match" if signature_valid else "mismatch",
+        ))
     if payment_intent and intent.invoice:
         fields.extend((
             field("Người nhận", mask(intent.shop.payee), mask(payment_intent["recipient"]),
@@ -475,10 +482,16 @@ def inspect_external(state, data, raw):
     invoice = find_invoice(state, normalize_order(data.get("order"))) if "amount" in info else None
     if invoice and info.get("amount") is not None:
         matches = info.get("currency") == "704" and Decimal(info["amount"]) == Decimal(invoice["amount"])
-        fields.append(field("Số tiền", money(invoice["amount"]), info["amount"] + " (" + info["currency"] + ")",
-                            "match" if matches else "mismatch"))
+        observed = info["amount"] + " (" + info["currency"] + ")"
+        fields.append(field("Số tiền", money(invoice["amount"]), observed, "match" if matches else "mismatch"))
+        note(trace, "compare_evidence", "Đối chiếu với hóa đơn thu ngân",
+             f"Số tiền trong QR khớp hóa đơn {invoice['code']}." if matches
+             else f"Phát hiện lệch số tiền: QR ghi {observed}, hóa đơn {invoice['code']} là {money(invoice['amount'])}.")
         if not matches:
             result.update(status="mismatch", message="Số tiền hoặc tiền tệ trong QR khác hóa đơn mô phỏng đã chọn.")
+            return result
+    note(trace, "request_review", "Chờ xác minh người nhận",
+         "Hồ sơ demo chưa liên kết tài khoản ngân hàng hoặc ví MoMo thật nên agent không tạo bản xem trước.")
     return result
 
 
@@ -636,7 +649,11 @@ def create_payment_intent(state, data):
         raise RequestError("Nhập mã hóa đơn để phát hành Payment Intent.")
     invoice = find_invoice(state, code)
     if not invoice or invoice["status"] != "open":
-        raise RequestError("Hóa đơn chưa sẵn sàng để phát hành Payment Intent.", 409)
+        raise RequestError(
+            f"Hóa đơn {code} đã được thanh toán trong phiên này. Bấm Phiên demo mới để chạy lại kịch bản."
+            if invoice else f"Không tìm thấy hóa đơn {code}.",
+            409,
+        )
     shop = SHOPS_BY_ID.get(invoice["shop"])
     if not shop:
         raise RequestError("Không tìm thấy hồ sơ quầy.", 409)

@@ -50,7 +50,7 @@ const root = document.querySelector("#app");
     locationAllowed: preference("location", true), historyAllowed: preference("history", true),
     suggestion: null, sample: null, invoiceQrSample: "invoice", uploaded: null, pastedQr: "", result: null, receipt: null,
     lastDraft: null, receiptCount: 0, replayed: false, lastInvoice: null, lastIntent: null, activeIntent: null,
-    selectedCaseId: "", trace: [], error: "", running: false,
+    selectedCaseId: "", trace: [], traceOpen: true, error: "", running: false,
   };
 
   function scenario() {
@@ -58,13 +58,18 @@ const root = document.querySelector("#app");
   }
 
   function exampleInvoice() {
-    const code = state.scenarioId === featuredScenario && scenario()?.expectedOrder;
+    const code = scenario()?.expectedOrder;
     return state.data.invoices.find((invoice) => invoice.code === code);
   }
 
   function canCompareInvoiceSamples() {
     const example = exampleInvoice();
-    return Boolean(example && state.suggestion?.invoice?.code === example.code);
+    return Boolean(state.scenarioId === featuredScenario && example && state.suggestion?.invoice?.code === example.code);
+  }
+
+  function paidInvoice() {
+    const codes = [state.order, scenario()?.intentOrder].filter(Boolean);
+    return state.data.invoices.find((invoice) => codes.includes(invoice.code) && invoice.status !== "open");
   }
 
   async function api(path, payload) {
@@ -103,8 +108,9 @@ const root = document.querySelector("#app");
     if (state.suggestion?.status !== "identified") return;
     const { merchant, invoice } = state.suggestion;
     let kind = canCompareInvoiceSamples() ? state.invoiceQrSample : (scenario()?.sample ?? "invoice");
-    if (!invoice && ["invoice", "wrong-payee", "wrong-amount"].includes(kind)) kind = "registered";
-    state.sample = { ...await sampleRequest(kind, merchant.id, invoice?.code), kind };
+    const qrOrder = scenario()?.sampleOrder || invoice?.code;
+    if (!qrOrder && ["invoice", "wrong-payee", "wrong-amount", "bad-crc"].includes(kind)) kind = "registered";
+    state.sample = { ...await sampleRequest(kind, merchant.id, qrOrder), kind };
   }
 
   function editPayment() {
@@ -129,9 +135,10 @@ const root = document.querySelector("#app");
     if (!choice) return;
     state.scenarioId = id;
     state.location = choice.location;
-    state.mode = "sample";
+    state.mode = choice.sampleText ? "text" : choice.intentOrder ? "intent" : "sample";
+    state.pastedQr = choice.sampleText || "";
     state.invoiceQrSample = "invoice";
-    state.manual = "";
+    state.manual = choice.merchant || "";
     state.order = choice.order || "";
     state.orderInput = state.order;
     state.amount = "";
@@ -180,6 +187,29 @@ const root = document.querySelector("#app");
     const issued = await api("cashier/intents", { order });
     state.data = await api("bootstrap");
     state.lastIntent = currentIntent(issued);
+  }
+
+  async function loadScenarioIntent() {
+    const currentScenario = scenario();
+    const order = currentScenario?.intentOrder;
+    if (!order) return;
+    state.data = await api("bootstrap");
+    const existing = state.data.paymentIntents.find((item) => item.order === order &&
+      ["active", "held"].includes(item.status) && item.expiresAt > Date.now());
+    if (!existing) await issuePaymentIntent(order);
+    const active = existing ? currentIntent(existing) : state.lastIntent;
+    if (active && currentScenario.tamperSignature) {
+      const flipped = active.payload.endsWith("0") ? "1" : "0";
+      state.activeIntent = {
+        ...active,
+        payload: active.payload.slice(0, -1) + flipped,
+        title: `Payment Intent ${active.intent.order} (chữ ký bị sửa)`,
+        tampered: true,
+      };
+    } else {
+      state.activeIntent = active;
+    }
+    state.mode = "intent";
   }
 
   async function launchIntent(value) {
@@ -247,6 +277,7 @@ const root = document.querySelector("#app");
     if (!qr) throw new Error("Chọn mã mẫu, tải ảnh hoặc dán chuỗi QR để kiểm tra.");
     const amount = state.amount.trim() === "" ? null : Number(state.amount);
     state.result = await api("agent/check", { ...input(), amount, qr });
+    if (state.result.case) state.selectedCaseId = state.result.case.id;
     state.trace = state.result.trace;
     state.stage = 2;
   }
@@ -277,9 +308,10 @@ const root = document.querySelector("#app");
         <label for="scenario">Kịch bản demo</label>
         <select id="scenario" ${state.running ? "disabled" : ""}>
           ${state.scenarioId ? "" : '<option value="" selected>Hóa đơn từ thu ngân</option>'}
-          ${state.data.scenarios.map((item) => `<option value="${item.id}" ${item.id === state.scenarioId ? "selected" : ""}>${escape(item.name)}</option>`).join("")}
+          ${[...new Set(state.data.scenarios.map((item) => item.group))].map((group) =>
+            `<optgroup label="${escape(group)}">${state.data.scenarios.filter((item) => item.group === group).map((item) =>
+              `<option value="${escape(item.id)}" ${item.id === state.scenarioId ? "selected" : ""}>${escape(item.name)}</option>`).join("")}</optgroup>`).join("")}
         </select>
-        ${scenario() && state.scenarioId !== featuredScenario ? `<p>${escape(scenario().guide)}</p>` : ""}
       </div>` : ""}
     </section>`;
   }
@@ -296,13 +328,152 @@ const root = document.querySelector("#app");
     </ol>`;
   }
 
+  function traceTone(item) {
+    const msg = item.message || "";
+    if (item.tool === "compare_evidence") return /lệch/i.test(msg) ? "bad" : "good";
+    if (item.tool === "policy_guardian") return msg.startsWith("HOLD") ? "warn" : "good";
+    if (item.tool === "payment_intent") return /chưa đủ căn cứ/i.test(msg) ? "bad" : "good";
+    if (["request_context", "request_amount", "request_review"].includes(item.tool)) return "warn";
+    if (item.tool === "parse_qr" && /lỗi|chưa|ngoài|không khớp/i.test(msg)) return "warn";
+    if (["create_preview", "record_once"].includes(item.tool)) return "good";
+    return "neutral";
+  }
+
   function activity() {
-    return `<section class="card activity" aria-labelledby="trace-title">
-      <div class="card-title">${icon("spark")} <h2 id="trace-title">Hoạt động của agent</h2></div>
+    return `<details class="card activity" data-trace-panel="true"${state.traceOpen ? " open" : ""}><summary>Nhật ký xử lý <span>(${state.trace.length} bước)</span></summary>
       ${state.trace.length ? `<ol class="timeline" aria-live="polite">
-        ${state.trace.map((item) => `<li><strong>${escape(item.title)}</strong><p>${escape(item.message)}</p></li>`).join("")}
+        ${state.trace.map((item) => `<li class="trace-${traceTone(item)}"><div class="trace-head"><strong>${escape(item.title)}</strong>${item.tool ? `<code class="tool-badge">${escape(item.tool)}</code>` : ""}</div><p>${escape(item.message)}</p></li>`).join("")}
       </ol>` : '<p class="empty" aria-live="polite">Đang tìm dữ liệu của quầy…</p>'}
-    </section>`;
+    </details>`;
+  }
+
+  function agentPipeline(context, trace) {
+    const shop = context.merchant || state.suggestion?.merchant;
+    const source = context.source || state.suggestion?.source;
+    const invoice = context.invoice || state.suggestion?.invoice;
+    const step1 = context.status === "needs_context"
+      ? { tone: "warn", detail: paidInvoice() ? "Phiếu đã thanh toán" : "Hỏi thêm căn cứ" }
+      : shop
+        ? { tone: "good", detail: ({ ranked: "Đề xuất theo vị trí", manual: "Khách chọn quầy", invoice: "Khớp phiếu thu ngân" })[source] || shop.name }
+        : { tone: "neutral", detail: "Chưa xác định quầy" };
+    const step2 = invoice
+      ? { tone: "good", detail: `Hóa đơn ${invoice.code}` }
+      : state.result && trace.some((item) => item.tool === "request_context")
+        ? { tone: "warn", detail: "Thiếu phiếu thu ngân" }
+        : state.result && trace.some((item) => item.tool === "request_amount")
+          ? { tone: "warn", detail: "Chờ nhập số tiền" }
+          : shop
+            ? { tone: "good", detail: "Hồ sơ quầy (QR tĩnh)" }
+            : { tone: "neutral", detail: "Chờ xác định quầy" };
+    const step3 = !state.result
+      ? { tone: "neutral", detail: "Chờ kiểm tra QR" }
+      : state.result.status === "match"
+        ? { tone: "good", detail: "Khớp dữ liệu đối chiếu" }
+        : state.result.status === "mismatch"
+          ? { tone: "bad", detail: "Phát hiện lệch dữ liệu" }
+          : state.result.policy?.decision === "HOLD"
+            ? {
+              tone: "warn",
+              detail: state.result.policy.reasonCodes?.includes("INTENT_SIGNATURE_INVALID") ? "Chữ ký QR không hợp lệ"
+                : state.result.policy.reasonCodes?.includes("INTENT_MISMATCH") ? "Khác hóa đơn đang trả"
+                : state.result.policy.reasonCodes?.includes("INTENT_EXPIRED") ? "QR đã hết hạn"
+                : "Yêu cầu đã ký bị tạm giữ",
+            }
+            : state.result.paymentQr
+              ? { tone: "warn", detail: `Đã đọc ${state.result.paymentQr.format}` }
+              : { tone: "warn", detail: "Dừng ở bước kiểm tra QR" };
+    const step4 = state.receipt
+      ? { tone: "good", detail: state.replayed ? "Chặn ghi trùng" : "Đã ghi sổ mô phỏng" }
+      : state.result?.preview
+        ? { tone: "active", detail: "Chờ khách xác nhận" }
+        : state.result?.policy?.decision === "HOLD"
+          ? { tone: "warn", detail: "Policy Guardian: HOLD" }
+          : state.result?.status === "mismatch"
+            ? { tone: "bad", detail: "Chặn trước xác nhận" }
+            : state.result
+              ? { tone: "warn", detail: "Chưa mở bản xem trước" }
+              : { tone: "neutral", detail: "Chưa đến bước duyệt" };
+    const stages = [
+      ["1. Xác định quầy", step1],
+      ["2. Hồ sơ & hóa đơn", step2],
+      ["3. Đọc & đối chiếu QR", step3],
+      ["4. Kiểm soát & duyệt", step4],
+    ];
+    return `<ol class="agent-pipeline" aria-label="Quy trình xử lý của agent">
+      ${stages.map(([label, stage]) => `<li class="pipe-step ${stage.tone}">
+        <span class="pipe-label">${escape(label)}</span>
+        <strong>${escape(stage.detail)}</strong>
+      </li>`).join("")}
+    </ol>`;
+  }
+
+  function agentDecision() {
+    const context = state.result ?? state.suggestion;
+    if (!context) return "";
+    const trace = context.trace ?? [];
+    const signals = [];
+    if (trace.some((step) => step.tool === "nearby_merchants")) {
+      const location = state.data.locations.find((item) => item.id === state.location);
+      if (location) signals.push(location.name + " · ±" + location.accuracy + " m");
+    }
+    if (context.source === "manual") signals.push("Quầy bạn chọn · " + context.merchant.name);
+    if (context.invoice) signals.push("Phiếu " + context.invoice.code + " · " + money(context.invoice.amount));
+    if (context.amounts?.length) signals.push("Lịch sử mẫu · " + context.amounts.map((item) => money(item.amount)).join(", "));
+    if (context.paymentQr) signals.push(context.paymentQr.format + (context.paymentQr.crc ? " · CRC khớp" : ""));
+    if (!context.invoice && state.result?.fields?.length && context.paymentQr && state.order) signals.push("Phiếu " + state.order);
+    if (context.agentRun?.length && state.activeIntent) {
+      signals.push((state.activeIntent.tampered ? "QR đã sửa chữ ký · " : "QR đã phát hành · ") + state.activeIntent.intent.order);
+    }
+    if (!signals.length) {
+      const lookup = trace.find((item) => ["lookup_invoice", "parse_qr", "request_context"].includes(item.tool));
+      signals.push(lookup?.message || "Chưa có quầy hoặc mã trên phiếu.");
+    }
+
+    let title, reason, next, tone;
+    const paid = paidInvoice();
+    if (state.receipt) {
+      title = state.replayed ? "Đã nhận diện lần gửi lại" : "Đã ghi nhận xác nhận";
+      reason = "Sổ giao dịch ghi nhận " + state.receipt.id + " · " + money(state.receipt.amount) + ".";
+      next = "Mở sổ giao dịch để xem biên nhận."; tone = "good";
+    } else if (paid) {
+      title = "Hóa đơn " + paid.code + " đã thanh toán";
+      reason = "Kịch bản này cần hóa đơn ở trạng thái chờ thanh toán. Giao dịch trước vẫn nằm trong sổ.";
+      next = "Bấm Phiên demo mới để chạy lại kịch bản với bộ hóa đơn mới."; tone = "warn";
+    } else if (context.preview) {
+      title = "Chờ bạn xác nhận";
+      reason = context.message;
+      next = "Đọc người nhận và số tiền trên bản xem trước rồi quyết định."; tone = "good";
+    } else if (context.policy?.decision === "HOLD") {
+      title = "Tạm giữ giao dịch";
+      reason = policyReasons(context.policy);
+      next = context.case ? "Mở hồ sơ TrustOps để xem bằng chứng." : "Kiểm tra lại mã do thu ngân phát hành."; tone = "warn";
+    } else if (context.status === "mismatch") {
+      title = "Dừng trước xác nhận";
+      reason = context.message;
+      next = "Đối chiếu dòng bị đánh dấu với thu ngân và quét lại QR."; tone = "bad";
+    } else if (context.status === "identified") {
+      title = context.source === "ranked" ? "Đề xuất " + context.merchant.name : "Đã xác định " + context.merchant.name;
+      reason = { ranked: "Vị trí đủ rõ để đề xuất quầy.", manual: "Dùng hồ sơ của quầy bạn vừa chọn.", invoice: "Mã trên phiếu khớp hóa đơn của thu ngân." }[context.source];
+      next = state.mode === "intent" && !state.activeIntent ? "Lấy QR từ thu ngân rồi bấm Kiểm tra QR." :
+        context.invoice ? "Kiểm tra QR với hồ sơ quầy và hóa đơn." : "Kiểm tra QR và chọn số tiền của lần mua."; tone = "neutral";
+    } else {
+      title = context.status === "needs_context" ? "Cần xác định quầy" : "Cần xác minh thêm";
+      reason = context.prompt || context.message;
+      next = context.paymentQr ? "Kiểm tra chủ tài khoản trong ứng dụng thanh toán." :
+        context.status === "needs_context" ? "Tra mã trên phiếu hoặc chọn quầy." :
+        trace.some((item) => item.tool === "request_amount") ? "Chọn hoặc nhập số tiền rồi kiểm tra lại." :
+        trace.some((item) => item.tool === "request_context") ? "Tra phiếu thu ngân rồi kiểm tra lại QR." : "Kiểm tra lại mã tại quầy."; tone = "warn";
+    }
+    const engine = context.policy ? "TrustFlow Policy" :
+      trace.some((item) => item.tool === "gemini") ? "Tham khảo Gemini" :
+      trace.some((item) => item.tool === "local_ranker") ? "Xếp hạng cục bộ" : "";
+    return `<section class="agent-decision ${tone}" aria-labelledby="decision-heading">
+      <div class="decision-head">${icon("workflow")}<h2 id="decision-heading">Agent xử lý thế nào?</h2>
+        ${engine ? `<span class="tag neutral">${escape(engine)}</span>` : ""}</div>
+      ${agentPipeline(context, trace)}
+      <div class="decision-grid"><div><h3>Căn cứ đã dùng</h3><ul>${signals.map((item) => `<li>${escape(item)}</li>`).join("")}</ul></div>
+        <div class="decision-verdict"><h3>Quyết định hiện tại</h3><strong>${escape(title)}</strong><p>${escape(reason)}</p></div>
+        <div><h3>Bước tiếp theo</h3><p>${escape(next)}</p></div></div></section>`;
   }
 
   function agentRun(run = state.result?.agentRun, caseRecord = state.result?.case, compact = false) {
@@ -315,7 +486,7 @@ const root = document.querySelector("#app");
       <p class="subtext">Mỗi agent có quyền hạn riêng; Policy Guardian chỉ có thể giữ luồng, không thể tự giải phóng giao dịch.</p>
       <ol class="agent-list">
         ${run.map((item) => `<li class="agent-item ${status[item.status] ?? "warn"}">
-          <div class="agent-item-head"><strong>${escape(item.agent)}</strong><span class="tag ${status[item.status] === "good" ? "good" : "neutral"}">${escape(item.status)}</span></div>
+          <div class="agent-item-head"><strong>${escape(item.agent)}</strong><span class="tag ${status[item.status] ?? "neutral"}">${escape(item.status)}</span></div>
           <p>${escape(item.summary)}</p>
           <div class="agent-meta"><span>${escape(item.source)}</span><span>${escape(item.authority)}</span></div>
           ${item.evidenceIds?.length ? `<div class="agent-evidence">Evidence: ${item.evidenceIds.map(escape).join(" · ")}</div>` : ""}
@@ -327,7 +498,7 @@ const root = document.querySelector("#app");
   function policyDecision(result = state.result) {
     if (!result?.policy) return "";
     const allowed = result.policy.decision === "ALLOW";
-    const reasons = result.policy.reasonCodes?.length ? result.policy.reasonCodes.join(" · ") : "Đủ căn cứ deterministic";
+    const reasons = policyReasons(result.policy);
     return `<section class="policy-card ${allowed ? "good" : "warn"}" aria-label="Quyết định Policy Guardian">
       <span class="evidence-icon" aria-hidden="true">${icon(allowed ? "shield" : "alert")}</span>
       <div><span class="policy-kicker">Policy Guardian · ${escape(result.policy.version)}</span>
@@ -337,14 +508,34 @@ const root = document.querySelector("#app");
     </section>`;
   }
 
+  function policyReasons(policy) {
+    const labels = {
+      INTENT_NOT_FOUND: "Chưa tìm thấy yêu cầu thanh toán", CASE_NOT_FOUND: "Thiếu hồ sơ kiểm tra",
+      INTENT_SIGNATURE_INVALID: "Chữ ký QR không hợp lệ", INTENT_HELD: "Yêu cầu đang bị giữ",
+      INTENT_NOT_ACTIVE: "Yêu cầu đã ngừng hiệu lực", CASE_REVIEWED_KEEP_HOLD: "TrustOps đã quyết định tiếp tục giữ",
+      INTENT_EXPIRED: "QR đã hết hạn", INVOICE_REQUIRED: "Thiếu hóa đơn thu ngân",
+      INTENT_MISMATCH: "Thông tin trên yêu cầu đã ký khác hóa đơn đang thanh toán",
+    };
+    return policy.reasonCodes?.map((code) => labels[code] ?? code).join(". ") || "Chữ ký, hóa đơn và hồ sơ quầy khớp nhau";
+  }
+
   function paymentEvidence() {
     const result = state.result;
     const context = result ?? state.suggestion;
     const shop = context?.merchant;
     const invoice = context?.invoice;
     if (result?.paymentQr) {
-      return '<section class="card evidence-card"><div class="card-title">' + icon("shield") +
-        '<h2>Căn cứ thanh toán</h2></div><p>Hồ sơ demo chưa liên kết với tài khoản nhận tiền thật của quầy.</p></section>';
+      const bad = result.status === "mismatch";
+      return `<section class="card evidence-card" aria-labelledby="evidence-title">
+        <div class="card-title">${icon("shield")} <h2 id="evidence-title">Căn cứ thanh toán</h2></div>
+        <div class="evidence-row ${bad ? "bad" : "warn"}">
+          <span class="evidence-icon" aria-hidden="true">${icon("alert")}</span>
+          <div><h3>${escape(result.paymentQr.format)}</h3>
+            <strong>${bad ? "Lệch số tiền so với hóa đơn mẫu" : "Chưa liên kết tài khoản nhận tiền thật"}</strong>
+            <p>${bad ? "Agent đã đối chiếu số tiền trong QR với hóa đơn và chặn trước xác nhận." : "Hồ sơ demo chưa liên kết với tài khoản ngân hàng hoặc ví MoMo thật của quầy."}</p>
+          </div>
+        </div>
+      </section>`;
     }
     const tone = result?.status === "match" ? "good" : result?.status === "mismatch" ? "bad" : result ? "warn" : "";
     const mismatch = result?.fields?.filter((row) => row.status === "mismatch") ?? [];
@@ -403,7 +594,7 @@ const root = document.querySelector("#app");
     const intentPicture = state.mode === "intent" && state.activeIntent ? qrImage(state.activeIntent.payload) : null;
     const picture = intentPicture || (state.mode === "sample" && state.sample ? qrImage(state.sample.payload) : null);
     const modes = [
-      ...(state.activeIntent ? [["intent", "Payment Intent"]] : []),
+      ...(state.activeIntent || scenario()?.intentOrder ? [["intent", "QR có chữ ký"]] : []),
       ["sample", "Mã mẫu"], ["photo", "Tải ảnh QR"], ["text", "Dán mã QR"],
     ];
     return `<section class="qr-section" aria-label="Mã QR">
@@ -418,7 +609,10 @@ const root = document.querySelector("#app");
           ${invoiceQrSamples.map(([kind, label]) => `<option value="${kind}" ${state.invoiceQrSample === kind ? "selected" : ""}>${label}</option>`).join("")}
         </select>
       </label>` : ""}
-      ${state.mode === "photo" ? `<div class="file-zone">
+      ${state.mode === "intent" && !state.activeIntent && scenario()?.intentOrder && !paidInvoice() ? `<div class="demo-slip">
+        <div class="slip-details">${icon("receipt")}<span>QR của hóa đơn <strong>${escape(scenario().intentOrder)}</strong></span></div>
+        <button type="button" class="btn primary compact" data-action="load-scenario-intent">Lấy QR từ thu ngân</button>
+      </div>` : state.mode === "photo" ? `<div class="file-zone">
         <label for="qr-photo">${uploaded ? escape(uploaded.name) : "Chọn ảnh chứa mã QR"}</label>
         <input id="qr-photo" type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" ${state.running ? "disabled" : ""}>
         <p>Chọn ảnh VietQR, QR EMVCo, MoMo, QR demo hoặc Payment Intent. Ảnh được đọc trên thiết bị trước khi gửi payload tới máy chủ demo.</p>
@@ -428,9 +622,10 @@ const root = document.querySelector("#app");
         <p>Dán VietQR, EMVCo, MoMo hoặc Payment Intent QR. Payment Intent được kiểm chứng với hóa đơn, merchant và chữ ký trước khi tạo bản xác nhận.</p>
       </div>` : picture ? `<div class="qr-preview">
         <img src="${escape(picture)}" width="65" height="65" alt="${state.mode === "intent" ? "Payment Intent QR" : "Mã QR mô phỏng"}">
-        <div><strong>${escape(state.mode === "intent" ? state.activeIntent.title : state.sample.title)}</strong><p>${state.mode === "intent" ? `Case ${escape(state.activeIntent.case.id)} · chữ ký và hạn dùng được kiểm chứng` : state.sample.kind === "registered" ? "Mã đã đăng ký của quầy" : "Mã mẫu để đối chiếu trước khi trả"}</p></div>
+        <div><strong>${escape(state.mode === "intent" ? state.activeIntent.title : state.sample.title)}</strong><p>${state.mode === "intent" ? `Case ${escape(state.activeIntent.case?.id ?? state.activeIntent.intent.caseId ?? "—")} · ${state.activeIntent.tampered ? "mô phỏng 1 ký tự chữ ký bị thay đổi" : "chữ ký và hạn dùng được kiểm chứng"}` : state.sample.kind === "registered" ? "Mã đã đăng ký của quầy" : "Mã mẫu để đối chiếu trước khi trả"}</p></div>
         <a class="btn compact" href="${escape(picture)}" download="${state.mode === "intent" ? "payment-intent.gif" : "qr-dung-quay-demo.gif"}" aria-label="Tải ảnh QR">${icon("download")} Tải ảnh</a>
-      </div>` : '<p class="muted">Chọn quầy hoặc tra mã đơn để mở QR mẫu.</p>'}
+      </div>` : paidInvoice() ? '<p class="muted">Hóa đơn của kịch bản này đã được thanh toán. Bấm Phiên demo mới để chạy lại.</p>'
+        : '<p class="muted">Chọn quầy hoặc tra mã đơn để mở QR mẫu.</p>'}
     </section>`;
   }
 
@@ -445,7 +640,7 @@ const root = document.querySelector("#app");
     const ready = suggestion?.status === "identified";
     const selectLocation = state.locationAllowed ? state.location ?? "" : "";
     const example = exampleInvoice();
-    const sameArea = example && selectLocation === scenario()?.location && suggestion?.candidates?.length === 2 && !state.order;
+    const sameArea = state.scenarioId === featuredScenario && example && selectLocation === scenario()?.location && suggestion?.candidates?.length === 2 && !state.order;
     const priceFor = (shop) => sameArea && state.data.invoices.some((invoice) => invoice.shop === shop.id && invoice.amount === example.amount)
       ? example.amount : null;
     const canCheck = qrReady();
@@ -472,7 +667,8 @@ const root = document.querySelector("#app");
           <p>${sameArea ? "Tra mã trên phiếu hoặc chọn quầy bạn đang mua." : escape(suggestion.prompt)}</p>
           <div class="candidate-grid">${suggestion.candidates.map((shop) => shopCard(shop, { pick: true, amount: priceFor(shop) })).join("")}</div>
         </section>` : '<p class="muted">Đang tra cứu quầy…</p>'}
-      ${sameArea ? cashierSlip(example) : ""}
+      ${example && !state.order && (sameArea || state.scenarioId === "no-location") ? cashierSlip(example) : ""}
+      ${paidInvoice() ? cashierSlip(paidInvoice()) : ""}
       ${ready && suggestion.invoice ? `<div class="invoice-amount"><div><span>Số tiền cần trả</span><br><strong>${money(suggestion.invoice.amount)}</strong></div><span>Hóa đơn ${escape(suggestion.invoice.code)}</span></div>`
         : ready ? `<div class="choices">
           ${suggestion.amounts.length ? '<p class="field-label">Mức từng trả tại quầy</p>' : ""}
@@ -536,12 +732,14 @@ const root = document.querySelector("#app");
     const passed = result.status === "match";
     const bad = result.status === "mismatch";
     const label = passed ? "Khớp" : bad ? "Không khớp" : "Cần xác minh";
+    const statusMessage = result.policy?.decision === "HOLD" ? policyReasons(result.policy) : (result.message || result.prompt);
     return `<div class="step-body" id="result">
       <h2 tabindex="-1" id="result-heading">Kết quả kiểm tra QR</h2>
-      ${statusBox(passed ? "good" : bad ? "bad" : "warn", label, result.message || result.prompt)}
+      ${statusBox(passed ? "good" : bad ? "bad" : "warn", label, statusMessage)}
       ${policyDecision(result)}
       ${paymentQrDetails(result.paymentQr)}
       ${comparison(result.fields)}
+      ${state.scenarioId === "missing-slip" && !state.order && result.status === "needs_review" && exampleInvoice() ? cashierSlip(exampleInvoice()) : ""}
       ${passed ? preview(result.preview) : ""}
       <div class="actions">
         ${passed ? `<button class="btn primary" type="button" data-action="confirm" ${state.running ? "disabled" : ""}>${icon("check")} Xác nhận giao dịch mô phỏng</button>` : ""}
@@ -576,11 +774,11 @@ const root = document.querySelector("#app");
 
   function checkout() {
     const example = exampleInvoice();
-    const subtitle = example
+    const subtitle = state.scenarioId === featuredScenario && example
       ? `Hai quầy gần nhau, cùng giá <strong>${money(example.amount)}</strong>. Dùng mã trên phiếu để tìm đúng quầy và đối chiếu QR trước khi trả.`
-      : "Agent gợi ý quầy và số tiền theo vị trí, lịch sử hoặc hóa đơn rồi đối chiếu QR trước khi trả.";
+      : escape(scenario()?.guide || "Đối chiếu QR với hóa đơn của thu ngân rồi duyệt giao dịch mô phỏng.");
     const activeStep = state.stage === 3 ? receiptPanel() : state.stage === 2 ? resultPanel() : sourceControls();
-    return hero("Thanh toán đúng quầy", subtitle, true) +
+    return hero("Thanh toán đúng quầy", subtitle, true) + agentDecision() +
       `<div class="columns"><section class="card checkout-card" aria-label="Luồng thanh toán">${steps()}${activeStep}</section>
         <aside class="evidence-stack" aria-label="Căn cứ và hoạt động của agent">${paymentEvidence()}${agentRun()}${activity()}</aside>
       </div>`;
@@ -794,6 +992,10 @@ const root = document.querySelector("#app");
     }
   }
 
+  root.addEventListener("toggle", (event) => {
+    if (event.target?.dataset?.tracePanel === "true") state.traceOpen = event.target.open;
+  }, true);
+
   root.addEventListener("input", (event) => {
     if (event.target.id === "payment-amount") {
       state.amount = event.target.value;
@@ -959,6 +1161,9 @@ const root = document.querySelector("#app");
           await issuePaymentIntent(value);
           state.selectedCaseId = state.lastIntent?.case?.id ?? "";
         });
+        break;
+      case "load-scenario-intent":
+        void busy(loadScenarioIntent);
         break;
       case "open-intent":
         void busy(() => launchIntent(state.data.paymentIntents.find((item) => item.id === value)));

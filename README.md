@@ -40,17 +40,17 @@ Mở `http://127.0.0.1:8787`. Dùng `npm run dev -- --port 8791` để đổi c�
 
 ## Thử các kịch bản
 
-| Kịch bản | Thao tác |
-| --- | --- |
-| Quầy quen, QR tĩnh | Chọn 35.000 ₫ hoặc nhập số tiền khác. Bấm **Kiểm tra QR** rồi xem bản xác nhận. |
-| Hai quầy cùng giá | Chọn kịch bản. Khi agent hỏi căn cứ, nhập `B-3502` và tra mã. |
-| Hóa đơn 49.000 ₫ | Kiểm tra QR hóa đơn `A-4901`. Bản xem trước lấy số tiền từ thu ngân. |
-| QR khác người nhận | Kiểm tra QR mẫu và xem hai định danh đã che trong bảng đối chiếu. |
-| QR sai số tiền | Kiểm tra QR mẫu để thấy 49.000 ₫ trên hóa đơn và 35.000 ₫ trên QR. |
-| QR chứa liên kết ngoài | Kiểm tra QR mẫu để thấy trạng thái **Cần xác minh**. |
-| Xác nhận hai lần | Xác nhận rồi chọn **Gửi lại xác nhận**. Cả hai lượt trả cùng mã giao dịch. |
+Demo có **16 kịch bản** chia thành 3 nhóm trong mục **Kịch bản demo** trên màn hình **Thanh toán** (xem hướng dẫn chi tiết tại [HUONG-DAN-SU-DUNG.md](HUONG-DAN-SU-DUNG.md)):
 
-Ở tab **Thu ngân**, lập hóa đơn mới, tải QR hoặc chọn **Dùng**. Trên màn thanh toán, chọn **Tải ảnh QR** để thử đọc ảnh đã tải về. **Phiên demo mới** tạo một bộ hóa đơn mẫu mới. **Quyền riêng tư** cho phép tắt vị trí mô phỏng hoặc lịch sử, và xóa lịch sử gợi ý của phiên.
+| Nhóm | Kịch bản tiêu biểu |
+| --- | --- |
+| **Tìm quầy và số tiền (4)** | Quầy quen QR tĩnh; Hai quầy cùng giá 35.000 ₫ (`B-3502`); Hóa đơn đổi thành 49.000 ₫ (`A-4901`); Tắt vị trí, tra phiếu cà phê (`C-2901`). |
+| **Đối chiếu QR (8)** | QR ghi người nhận khác; QR sai số tiền hóa đơn; QR chứa liên kết ngoài; Quét hóa đơn khi chưa đưa phiếu; Cùng quầy, quét nhầm đơn bên cạnh; QR hóa đơn bị lỗi CRC; VietQR đúng giá, chưa rõ chủ tài khoản; QR MoMo cá nhân lệch số tiền (`2\|99\|...`). |
+| **Kiểm soát giao dịch (4)** | Xác nhận hai lần (chống ghi trùng); Thu ngân phát hành QR có chữ ký (`ALLOW`); QR có chữ ký thuộc một hóa đơn khác (`HOLD`); QR có chữ ký bị sửa chữ ký (`HOLD` + TrustOps). |
+
+Khung **Agent xử lý thế nào?** hiển thị quy trình 4 bước trực tiếp (`1. Xác định quầy` → `2. Hồ sơ & hóa đơn` → `3. Đọc & đối chiếu QR` → `4. Kiểm soát & duyệt`), căn cứ đã dùng, quyết định hiện tại và bước tiếp theo. **Nhật ký xử lý** mở sẵn từng lệnh tool thực tế do backend trả về (`lookup_invoice`, `rank_merchants`, `parse_qr`, `compare_evidence`, `payment_intent`, `policy_guardian`…).
+
+Ở tab **Thu ngân**, lập hóa đơn mới, phát hành **Payment Intent** có chữ ký, tải QR hoặc chọn **Dùng**. Ở tab **TrustOps**, xem case audit trail, kết quả từng specialist agent trong **Agent Run** và quyết định giữ Safety Hold. **Phiên demo mới** tạo lại bộ hóa đơn và sổ giao dịch mới. **Quyền riêng tư** cho phép tắt vị trí mô phỏng hoặc lịch sử, và xóa lịch sử gợi ý của phiên.
 
 ## Agent và kiểm tra dữ liệu
 

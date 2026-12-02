@@ -46,13 +46,22 @@ const history = {
 };
 
 export const scenarios = [
-  { id: "familiar", name: "Quầy quen, QR tĩnh", location: "near-com", sample: "registered", guide: "Thử chọn một mức từng trả hoặc nhập số tiền của lần mua này." },
-  { id: "overlap", name: "Hai quầy cùng giá 35.000 ₫", location: "between", expectedOrder: "B-3502", sample: "invoice", guide: "Hai quầy cùng nằm trong vùng sai số. Mã in trên phiếu của bạn là B-3502." },
-  { id: "invoice-49", name: "Hóa đơn đổi thành 49.000 ₫", location: "near-com", order: "A-4901", sample: "invoice", guide: "Hóa đơn hôm nay có giá 49.000 ₫. Mức từng trả thường là 35.000 ₫." },
-  { id: "wrong-payee", name: "QR ghi người nhận khác", location: "near-com", order: "A-4901", sample: "wrong-payee", guide: "Hãy đối chiếu người nhận đọc từ QR với hồ sơ của quầy." },
-  { id: "wrong-amount", name: "QR sai số tiền hóa đơn", location: "near-com", order: "A-4901", sample: "wrong-amount", guide: "QR ghi 35.000 ₫. Thu ngân đã lập hóa đơn 49.000 ₫." },
-  { id: "unsupported", name: "QR chứa liên kết ngoài", location: "near-com", order: "A-4901", sample: "unsupported", guide: "Ảnh QR mẫu chứa địa chỉ minh họa. Agent sẽ yêu cầu kiểm tra lại mã." },
-  { id: "replay", name: "Xác nhận hai lần", location: "near-coffee", order: "C-2901", sample: "invoice", guide: "Xác nhận giao dịch, sau đó bấm Gửi lại xác nhận để kiểm tra sổ giao dịch." },
+  { id: "familiar", group: "Tìm quầy và số tiền", name: "Quầy quen, QR tĩnh", location: "near-com", sample: "registered", guide: "Thử chọn một mức từng trả hoặc nhập số tiền của lần mua này." },
+  { id: "overlap", group: "Tìm quầy và số tiền", name: "Hai quầy cùng giá 35.000 ₫", location: "between", expectedOrder: "B-3502", sample: "invoice", guide: "Hai quầy cùng nằm trong vùng sai số. Mã in trên phiếu của bạn là B-3502." },
+  { id: "invoice-49", group: "Tìm quầy và số tiền", name: "Hóa đơn đổi thành 49.000 ₫", location: "near-com", order: "A-4901", sample: "invoice", guide: "Hóa đơn hôm nay có giá 49.000 ₫. Mức từng trả thường là 35.000 ₫." },
+  { id: "wrong-payee", group: "Đối chiếu QR", name: "QR ghi người nhận khác", location: "near-com", order: "A-4901", sample: "wrong-payee", guide: "Hãy đối chiếu người nhận đọc từ QR với hồ sơ của quầy." },
+  { id: "wrong-amount", group: "Đối chiếu QR", name: "QR sai số tiền hóa đơn", location: "near-com", order: "A-4901", sample: "wrong-amount", guide: "QR ghi 35.000 ₫. Thu ngân đã lập hóa đơn 49.000 ₫." },
+  { id: "unsupported", group: "Đối chiếu QR", name: "QR chứa liên kết ngoài", location: "near-com", order: "A-4901", sample: "unsupported", guide: "Ảnh QR mẫu chứa địa chỉ minh họa. Agent sẽ yêu cầu kiểm tra lại mã." },
+  { id: "replay", group: "Kiểm soát giao dịch", name: "Xác nhận hai lần", location: "near-coffee", order: "C-2901", sample: "invoice", guide: "Xác nhận giao dịch, sau đó bấm Gửi lại xác nhận để kiểm tra sổ giao dịch." },
+  { id: "no-location", name: "Tắt vị trí, tra phiếu cà phê", group: "Tìm quầy và số tiền", location: null, expectedOrder: "C-2901", sample: "invoice", guide: "Bạn chưa chia sẻ vị trí. Dùng phiếu C-2901 để tìm quầy và số tiền của đơn." },
+  { id: "missing-slip", name: "Quét hóa đơn khi chưa đưa phiếu", group: "Đối chiếu QR", location: null, merchant: "com-goc-san", sample: "invoice", sampleOrder: "A-4901", expectedOrder: "A-4901", guide: "Kiểm tra QR trước khi tra phiếu. Sau đó tra mã A-4901 để xem vì sao quyết định thay đổi." },
+  { id: "wrong-slip", name: "Cùng quầy, quét nhầm đơn bên cạnh", group: "Đối chiếu QR", location: "near-com", order: "A-4901", sample: "invoice", sampleOrder: "A-3501", guide: "Bạn cầm phiếu A-4901 nhưng quét QR của đơn A-3501. So từng dòng ở bảng đối chiếu." },
+  { id: "damaged-qr", name: "QR hóa đơn bị lỗi CRC", group: "Đối chiếu QR", location: "near-com", order: "A-4901", sample: "bad-crc", guide: "Thu ngân đã lập đúng hóa đơn. Kiểm tra xem agent dừng ở đâu khi nội dung QR bị lỗi." },
+  { id: "bank-amount", name: "VietQR đúng giá, chưa rõ chủ tài khoản", group: "Đối chiếu QR", location: null, order: "A-4901", sampleText: "00020101021238540010A00000072701240006970403011000000000000208QRIBFTTA53037045405490005802VN6304D7EE", guide: "VietQR mẫu ghi 49.000 ₫. Kiểm tra xem số tiền khớp hóa đơn đã đủ để xác nhận người nhận chưa." },
+  { id: "momo-mismatch", name: "QR MoMo cá nhân lệch số tiền", group: "Đối chiếu QR", location: null, order: "A-4901", sampleText: "2|99|0900001234|Người nhận mẫu||0|0|35000||transfer_myqr", guide: "QR MoMo mẫu ghi 35.000 ₫ trong khi hóa đơn A-4901 là 49.000 ₫. Agent tách dữ liệu QR và chặn trước xác nhận." },
+  { id: "signed-order", name: "Thu ngân phát hành QR có chữ ký", group: "Kiểm soát giao dịch", location: null, order: "C-2901", intentOrder: "C-2901", guide: "Lấy QR do thu ngân phát hành, rồi kiểm tra chữ ký, hóa đơn và quyền tạo bản xem trước." },
+  { id: "signed-other", name: "QR có chữ ký thuộc một hóa đơn khác", group: "Kiểm soát giao dịch", location: null, order: "A-3501", intentOrder: "A-4901", guide: "Phiếu cần trả là A-3501. Lấy QR đã ký cho A-4901 rồi kiểm tra lý do hồ sơ bị giữ ở TrustOps." },
+  { id: "tampered-intent", name: "QR có chữ ký bị sửa chữ ký", group: "Kiểm soát giao dịch", location: null, order: "B-3502", intentOrder: "B-3502", tamperSignature: true, guide: "Lấy QR có chữ ký cho B-3502 (mô phỏng bị sửa 1 ký tự chữ ký) để xem Policy Guardian tạm giữ giao dịch." },
 ];
 
 export function freshSession() {
@@ -559,7 +568,8 @@ async function checkPaymentIntent(state, context, intent, qr, trace, now, env) {
   const reasons = [];
   if (!paymentIntent) reasons.push("INTENT_NOT_FOUND");
   if (paymentIntent && !caseRecord) reasons.push("CASE_NOT_FOUND");
-  if (paymentIntent && !(await validIntentSignature(paymentIntent, qr.signature, env))) reasons.push("INTENT_SIGNATURE_INVALID");
+  const signatureValid = Boolean(paymentIntent && (await validIntentSignature(paymentIntent, qr.signature, env)));
+  if (paymentIntent && !signatureValid) reasons.push("INTENT_SIGNATURE_INVALID");
   if (paymentIntent?.status === "held") reasons.push("INTENT_HELD");
   else if (paymentIntent && paymentIntent.status !== "active") reasons.push("INTENT_NOT_ACTIVE");
   if (caseRecord?.status === "reviewed") reasons.push("CASE_REVIEWED_KEEP_HOLD");
@@ -612,8 +622,18 @@ async function checkPaymentIntent(state, context, intent, qr, trace, now, env) {
   }
 
   const fields = [
-    field("Payment Intent", intent.invoice ? "Hóa đơn " + intent.invoice.code : "Cần hóa đơn", paymentIntent ? "Đã tìm thấy" : "Không tìm thấy", paymentIntent && intent.invoice ? "match" : "pending"),
+    field(
+      "Payment Intent",
+      intent.invoice ? "Hóa đơn " + intent.invoice.code : "Cần hóa đơn",
+      paymentIntent ? "Hóa đơn " + paymentIntent.order : "Không tìm thấy",
+      paymentIntent && intent.invoice
+        ? (paymentIntent.order === intent.invoice.code ? "match" : "mismatch")
+        : "pending",
+    ),
   ];
+  if (paymentIntent) {
+    fields.push(field("Chữ ký QR", "Chữ ký HMAC hợp lệ", signatureValid ? "Hợp lệ" : "Không hợp lệ", signatureValid ? "match" : "mismatch"));
+  }
   if (paymentIntent && intent.invoice) {
     fields.push(
       field("Người nhận", mask(intent.shop.payee), mask(paymentIntent.recipient), paymentIntent.recipient === intent.shop.payee ? "match" : "mismatch"),
@@ -660,12 +680,21 @@ async function checkQr(state, input, now, locationChoice, env) {
       const invoice = state.invoices.find((item) => item.code === code);
       if (invoice) {
         const matches = paymentQr.currency === "704" && Number(paymentQr.amount) === invoice.amount;
-        result.fields.push(field("Số tiền", money(invoice.amount), paymentQr.amount + " (" + paymentQr.currency + ")", matches ? "match" : "mismatch"));
+        const observed = paymentQr.amount + " (" + paymentQr.currency + ")";
+        result.fields.push(field("Số tiền", money(invoice.amount), observed, matches ? "match" : "mismatch"));
+        addTrace(trace, "compare_evidence", "Đối chiếu với hóa đơn thu ngân", matches
+          ? `Số tiền trong QR khớp hóa đơn ${invoice.code}.`
+          : `Phát hiện lệch số tiền: QR ghi ${observed}, hóa đơn ${invoice.code} là ${money(invoice.amount)}.`);
         if (!matches) {
           result.status = "mismatch";
           result.message = "Số tiền hoặc tiền tệ trong QR khác hóa đơn mô phỏng đã chọn.";
+          return result;
         }
       }
+    }
+    if (!problem) {
+      addTrace(trace, "request_review", "Chờ xác minh người nhận",
+        "Hồ sơ demo chưa liên kết tài khoản ngân hàng hoặc ví MoMo thật nên agent không tạo bản xem trước.");
     }
     return result;
   }
@@ -808,7 +837,9 @@ async function issuePaymentIntent(state, input, now, env) {
   if (!code) throw new RequestError("Nhập mã hóa đơn để phát hành Payment Intent.");
   const invoice = state.invoices.find((item) => item.code === code);
   if (!invoice || invoice.status !== "open") {
-    throw new RequestError("Hóa đơn chưa sẵn sàng để phát hành Payment Intent.", 409);
+    throw new RequestError(invoice
+      ? `Hóa đơn ${code} đã được thanh toán trong phiên này. Bấm Phiên demo mới để chạy lại kịch bản.`
+      : `Không tìm thấy hóa đơn ${code}.`, 409);
   }
   const shop = shopById(invoice.shop);
   if (!shop) throw new RequestError("Không tìm thấy hồ sơ quầy.", 409);
