@@ -205,6 +205,26 @@ class PythonApiTest(TestCase):
             self.assertEqual(recovered["merchant"]["id"], "com-goc-san")
             conn.getresponse.return_value.__enter__.side_effect = None
             response.status = 200
+
+            payloads = iter([
+                {"choice": "counter_1"},
+                {"choice": "amount_2", "reason": "Khung trưa hay gọi suất 42.000 ₫."},
+            ])
+            response.read.side_effect = lambda *_args: json.dumps({
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(next(payloads))}]}}],
+            }).encode()
+            gemini_suggested = self.call("agent/suggest", {"location": "near-com", "history": True, "engine": "gemini"})
+            self.assertEqual(gemini_suggested["suggestedAmount"]["amount"], 42000)
+            self.assertEqual(gemini_suggested["suggestedAmount"]["source"], "gemini")
+
+            response.read.side_effect = None
+            response.read.return_value = json.dumps({
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps({"choice": "ask", "reason": "Hai mức gần nhau."})}]}}],
+            }).encode()
+            gemini_ask = self.call("agent/suggest", {"merchant": "com-goc-san", "history": True, "engine": "gemini"})
+            self.assertIsNone(gemini_ask["suggestedAmount"])
+
+            reply("counter_1")
             calls = conn.request.call_count
             self.assertEqual(self.call("agent/suggest", {})["status"], "needs_context")
             self.call("agent/suggest", {**near, "merchant": "com-goc-san"})

@@ -205,7 +205,22 @@ def resolve_intent(state, data, trace, location_choice=None):
     return Intent(shop=ranked[0][0], source="ranked")
 
 
-def describe_intent(state, intent, data, trace):
+def local_suggested_amount(shop, location, visits):
+    if not visits:
+        return None
+    if location:
+        best = max(
+            visits,
+            key=lambda visit: (visit.count + max(0.0, 1.0 - abs(visit.hour - location.hour) / 4.0) * 2.0, visit.count),
+        )
+        reason = f"Đã trả {best.count} lần quanh khung {best.hour}h tại {shop.name}."
+    else:
+        best = max(visits, key=lambda visit: visit.count)
+        reason = f"Mức thường trả nhất tại {shop.name} ({best.count} lần)."
+    return {"amount": best.amount, "source": "local_ranker", "reason": reason}
+
+
+def describe_intent(state, intent, data, trace, amount_suggestion=None):
     shop, invoice = intent.shop, intent.invoice
     if not shop:
         return {
@@ -213,9 +228,24 @@ def describe_intent(state, intent, data, trace):
             "candidates": [candidate.public() for candidate in intent.candidates], "trace": trace,
         }
     amounts = []
+    visits = ()
     if invoice is None and data.get("history") is True and not state["historyCleared"]:
-        visits = sorted(HISTORY[shop.id], key=lambda visit: visit.count, reverse=True)
+        visits = tuple(sorted(HISTORY[shop.id], key=lambda visit: visit.count, reverse=True))
         amounts = [{"amount": visit.amount, "count": visit.count} for visit in visits[:2]]
+    position = data.get("location")
+    location = LOCATIONS_BY_ID.get(position) if isinstance(position, str) else None
+    suggested_amount = None
+    if invoice is None and visits:
+        if isinstance(amount_suggestion, dict) and amount_suggestion.get("status") == "suggested":
+            suggested_amount = {
+                "amount": amount_suggestion["amount"],
+                "source": amount_suggestion["source"],
+                "reason": amount_suggestion["reason"],
+            }
+        elif isinstance(amount_suggestion, dict) and amount_suggestion.get("status") == "ask":
+            suggested_amount = None
+        else:
+            suggested_amount = local_suggested_amount(shop, location, visits[:2])
     note(trace, "merchant_profile", "Tra hồ sơ quầy",
          f"Người nhận đã đăng ký của {shop.name} là {mask(shop.payee)}.")
     if invoice:
@@ -224,18 +254,24 @@ def describe_intent(state, intent, data, trace):
     else:
         note(trace, "amount_source", "Chuẩn bị lựa chọn số tiền",
              f"Có {len(amounts)} mức từng trả tại quầy." if amounts else "Để khách nhập số tiền lần mua này.")
+        if suggested_amount:
+            title = "Gemini đề xuất số tiền" if suggested_amount["source"] == "gemini" else "Đề xuất số tiền"
+            note(trace, "suggest_amount", title,
+                 f"Đề xuất {money(suggested_amount['amount'])} — {suggested_amount['reason']} Khách vẫn có thể sửa.")
+        elif isinstance(amount_suggestion, dict) and amount_suggestion.get("status") == "ask":
+            note(trace, "suggest_amount", "Gemini hỏi số tiền", amount_suggestion["reason"])
     return {
         "status": "identified", "merchant": shop.public(), "recipient": mask(shop.payee),
         "invoice": public_invoice(invoice) if invoice else None, "source": intent.source,
-        "amounts": amounts, "trace": trace,
+        "amounts": amounts, "suggestedAmount": suggested_amount, "trace": trace,
     }
 
 
-def suggest(state, data, location_choice=None):
+def suggest(state, data, location_choice=None, amount_choice=None):
     trace = []
     intent = resolve_intent(state, data, trace, location_choice)
     state["draft"] = None
-    return describe_intent(state, intent, data, trace)
+    return describe_intent(state, intent, data, trace, amount_choice)
 
 
 def demo_payload(payee, amount=0, order="-"):

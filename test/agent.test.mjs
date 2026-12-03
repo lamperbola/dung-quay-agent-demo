@@ -36,6 +36,9 @@ test("Ranks a nearby shop, offers history, and takes the amount the customer cho
   const sources = await call("agent/suggest", nearCom);
   assert.equal(sources.merchant.id, "com-goc-san");
   assert.deepEqual(sources.amounts.map(({ amount }) => amount), [35000, 42000]);
+  assert.equal(sources.suggestedAmount.amount, 35000);
+  assert.equal(sources.suggestedAmount.source, "local_ranker");
+  assert.ok(sources.trace.some((event) => event.tool === "suggest_amount"));
   const needAmount = await call("agent/check", { ...nearCom, qr: registered });
   assert.equal(needAmount.status, "needs_review");
   assert.equal(needAmount.preview, undefined);
@@ -194,6 +197,25 @@ test("Uses Gemini distance evidence and asks for input on ambiguity, disagreemen
   const recovered = await call("agent/suggest", near);
   assert.equal(attempts, 2);
   assert.equal(recovered.merchant.id, "com-goc-san");
+
+  const amountCallStart = remote.mock.callCount();
+  remote.mock.mockImplementationOnce(async () => Response.json({
+    candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({ choice: "counter_1" }) }] } }],
+  }, { status: 200 }), amountCallStart);
+  remote.mock.mockImplementationOnce(async () => Response.json({
+    candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({ choice: "amount_2", reason: "Khung trưa hay gọi suất 42.000 ₫." }) }] } }],
+  }, { status: 200 }), amountCallStart + 1);
+  const geminiSuggested = await call("agent/suggest", { ...nearCom, engine: "gemini" });
+  assert.equal(geminiSuggested.suggestedAmount.amount, 42000);
+  assert.equal(geminiSuggested.suggestedAmount.source, "gemini");
+  assert.match(geminiSuggested.suggestedAmount.reason, /42\.000/);
+
+  remote.mock.mockImplementationOnce(async () => Response.json({
+    candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({ choice: "ask", reason: "Hai mức trả gần nhau." }) }] } }],
+  }, { status: 200 }), remote.mock.callCount());
+  const geminiAsk = await call("agent/suggest", { merchant: "com-goc-san", history: true, engine: "gemini" });
+  assert.equal(geminiAsk.suggestedAmount, null);
+
   const count = remote.mock.callCount();
   await call("agent/suggest", {});
   await call("agent/suggest", { ...near, merchant: "com-goc-san" });

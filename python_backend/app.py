@@ -17,7 +17,7 @@ from .agent import (
     external_scan, review_held_case, sample_qr, suggest,
 )
 from .demo_data import bootstrap, fresh_session
-from .gemini import DEFAULT_MODEL, location_choice
+from .gemini import DEFAULT_MODEL, amount_choice, location_choice
 from .store import SESSION_TTL, SessionStore
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -130,7 +130,12 @@ class DemoHandler(BaseHTTPRequestHandler):
             raise RequestError("Không tìm thấy API này.", 404)
         if action is suggest or (action is check_qr and not external_scan(data.get("qr"))):
             choice = location_choice(data, self.server.gemini_key, self.server.gemini_model)
-            action = partial(action, location_choice=choice)
+            if action is suggest:
+                current_state = self.server.store.read(session_id)
+                suggested_amount = amount_choice(current_state, data, choice, self.server.gemini_key, self.server.gemini_model)
+                action = partial(action, location_choice=choice, amount_choice=suggested_amount)
+            else:
+                action = partial(action, location_choice=choice)
         return self.server.store.update(session_id, action, data), cookie
 
     @staticmethod

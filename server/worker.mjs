@@ -241,37 +241,21 @@ function nearby(location, withHistory) {
   }).filter(({ distance }) => distance <= maxDistance).sort((a, b) => b.score - a.score || a.distance - b.distance);
 }
 
-async function geminiLocationChoice(input, env) {
-  const engine = input.engine;
-  if (engine !== undefined && engine !== null && engine !== "" && engine !== "local" && engine !== "gemini") {
-    throw new RequestError("Chế độ xếp hạng không hợp lệ.");
-  }
-  if (engine === "local") return null;
-  const location = locations.find((item) => item.id === input.location);
-  const key = env.GEMINI_API_KEY?.trim();
-  if (!key || !location || input.merchant || normalizeOrder(input.order)) return null;
+function geminiModels(env) {
   const primary = env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-  if (!/^[A-Za-z0-9._-]+$/.test(primary)) return "unavailable";
+  if (!/^[A-Za-z0-9._-]+$/.test(primary)) return null;
   const rawFallbacks = (env.GEMINI_FALLBACK_MODELS || "").trim();
   const fallbackList = rawFallbacks
     ? rawFallbacks.split(",").map((item) => item.trim()).filter(Boolean)
     : ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite"];
-  const models = [primary, ...fallbackList.filter((m) => m !== primary && /^[A-Za-z0-9._-]+$/.test(m))];
-  const aliases = new Map([["ask", "ask"]]);
-  const counters = nearby(location, false).map(({ shop, distance }, index) => {
-    const id = "counter_" + (index + 1);
-    aliases.set(id, shop.id);
-    return { id, distanceM: Math.round(distance * 10) / 10 };
-  });
-  const instruction = "Choose the counter most consistent with the distance measurements. " +
-    "Return ask if there is no clear winner or multiple counters are within the accuracy radius.";
+  return [primary, ...fallbackList.filter((m) => m !== primary && /^[A-Za-z0-9._-]+$/.test(m))];
+}
+
+async function callGeminiJson(key, models, instruction, evidence, responseSchema) {
   const payload = {
     systemInstruction: { parts: [{ text: instruction }] },
-    contents: [{ role: "user", parts: [{ text: JSON.stringify({ accuracyM: location.accuracy, counters }) }] }],
-    generationConfig: { maxOutputTokens: 1024, responseMimeType: "application/json", responseSchema: {
-      type: "OBJECT", required: ["choice"],
-      properties: { choice: { type: "STRING", enum: [...aliases.keys()] } },
-    } },
+    contents: [{ role: "user", parts: [{ text: JSON.stringify(evidence) }] }],
+    generationConfig: { maxOutputTokens: 1024, responseMimeType: "application/json", responseSchema },
   };
   for (const model of models) {
     try {
@@ -288,21 +272,86 @@ async function geminiLocationChoice(input, env) {
         } catch { /* ignore body parse errors */ }
         console.warn(`Gemini HTTP ${response.status} (${model})${detail ? ": " + detail : ""}`);
         if ([404, 500, 502, 503, 504].includes(response.status)) continue;
-        return "unavailable";
+        return null;
       }
       const candidate = (await response.json()).candidates?.[0];
       if (candidate?.finishReason !== "STOP") {
         console.warn(`Gemini incomplete response (${model}): ${candidate?.finishReason ?? "empty"}`);
-        return "unavailable";
+        return null;
       }
       const output = candidate.content.parts.filter((part) => !part.thought).map((part) => part.text).join("");
-      return aliases.get(JSON.parse(output).choice) ?? "unavailable";
+      return JSON.parse(output);
     } catch (error) {
       console.warn(`Gemini request failed (${model}): ${error?.name ?? "Error"} ${error?.message ?? ""}`.trim());
       continue;
     }
   }
-  return "unavailable";
+  return null;
+}
+
+async function geminiLocationChoice(input, env) {
+  const engine = input.engine;
+  if (engine !== undefined && engine !== null && engine !== "" && engine !== "local" && engine !== "gemini") {
+    throw new RequestError("Chế độ xếp hạng không hợp lệ.");
+  }
+  if (engine === "local") return null;
+  const location = locations.find((item) => item.id === input.location);
+  const key = env.GEMINI_API_KEY?.trim();
+  if (!key || !location || input.merchant || normalizeOrder(input.order)) return null;
+  const models = geminiModels(env);
+  if (!models) return "unavailable";
+  const aliases = new Map([["ask", "ask"]]);
+  const counters = nearby(location, false).map(({ shop, distance }, index) => {
+    const id = "counter_" + (index + 1);
+    aliases.set(id, shop.id);
+    return { id, distanceM: Math.round(distance * 10) / 10 };
+  });
+  const instruction = "Choose the counter most consistent with the distance measurements. " +
+    "Return ask if there is no clear winner or multiple counters are within the accuracy radius.";
+  const parsed = await callGeminiJson(key, models, instruction, { accuracyM: location.accuracy, counters }, {
+    type: "OBJECT", required: ["choice"],
+    properties: { choice: { type: "STRING", enum: [...aliases.keys()] } },
+  });
+  return parsed ? (aliases.get(parsed.choice) ?? "unavailable") : "unavailable";
+}
+
+async function geminiAmountChoice(state, input, resolvedShopId, env) {
+  const key = env.GEMINI_API_KEY?.trim();
+  if (input.engine !== "gemini" || !key || (input.amount !== undefined && input.amount !== null && input.amount !== "")) return null;
+  if (input.history !== true || state.historyCleared || normalizeOrder(input.order)) return null;
+  const shop = (typeof input.merchant === "string" ? shopById(input.merchant) : null)
+    ?? (typeof resolvedShopId === "string" ? shopById(resolvedShopId) : null);
+  if (!shop) return null;
+  const visits = [...(history[shop.id] || [])].sort((left, right) => right.count - left.count).slice(0, 2);
+  const models = geminiModels(env);
+  if (!visits.length || !models) return null;
+  const location = locations.find((item) => item.id === input.location) ?? null;
+  const aliases = new Map([["ask", null]]);
+  const options = visits.map((visit, index) => {
+    const id = "amount_" + (index + 1);
+    aliases.set(id, visit.amount);
+    return { id, amountVnd: visit.amount, count: visit.count, typicalHour: visit.hour };
+  });
+  const instruction = "Choose the most likely payment amount option based on visit frequency and current hour. " +
+    "Return ask if there is no clear favorite. Keep reason short in Vietnamese (under 110 characters).";
+  const parsed = await callGeminiJson(key, models, instruction, { currentHour: location?.hour ?? null, options }, {
+    type: "OBJECT", required: ["choice", "reason"],
+    properties: {
+      choice: { type: "STRING", enum: [...aliases.keys()] },
+      reason: { type: "STRING" },
+    },
+  });
+  if (!parsed || !aliases.has(parsed.choice)) return null;
+  const reason = String(parsed.reason ?? "").trim().slice(0, 140);
+  if (parsed.choice === "ask") {
+    return { status: "ask", reason: reason || "Gemini đề nghị để khách tự chọn số tiền." };
+  }
+  return {
+    status: "suggested",
+    amount: aliases.get(parsed.choice),
+    source: "gemini",
+    reason: reason || "Gemini chọn từ tần suất và khung giờ quen thuộc.",
+  };
 }
 
 function resolveIntent(state, input, trace, locationChoice) {
@@ -362,16 +411,59 @@ function resolveIntent(state, input, trace, locationChoice) {
   return { shop: first.shop, source: "ranked" };
 }
 
-function suggestion(state, intent, input, trace) {
+function localSuggestedAmount(shop, location, visits) {
+  if (!visits.length) return null;
+  let best = visits[0];
+  let bestScore = -1;
+  for (const visit of visits) {
+    const score = location
+      ? visit.count + Math.max(0, 1 - Math.abs(visit.hour - location.hour) / 4) * 2
+      : visit.count;
+    if (score > bestScore || (score === bestScore && visit.count > best.count)) {
+      best = visit;
+      bestScore = score;
+    }
+  }
+  const reason = location
+    ? `Đã trả ${best.count} lần quanh khung ${best.hour}h tại ${shop.name}.`
+    : `Mức thường trả nhất tại ${shop.name} (${best.count} lần).`;
+  return { amount: best.amount, source: "local_ranker", reason };
+}
+
+function suggestion(state, intent, input, trace, amountSuggestion = null) {
   if (!intent.shop) {
     return { status: "needs_context", prompt: intent.prompt, candidates: (intent.candidates || shops).map(publicShop), trace };
   }
-  const suggestions = intent.invoice ? [] : amountsFor(intent.shop, state, input.history);
+  const visits = intent.invoice || input.history !== true || state.historyCleared
+    ? []
+    : [...(history[intent.shop.id] || [])].sort((left, right) => right.count - left.count).slice(0, 2);
+  const suggestions = visits.map(({ amount, count }) => ({ amount, count }));
+  const location = input.location ? locations.find((item) => item.id === input.location) ?? null : null;
+  let suggestedAmount = null;
+  if (!intent.invoice && visits.length) {
+    if (amountSuggestion?.status === "suggested") {
+      suggestedAmount = {
+        amount: amountSuggestion.amount,
+        source: amountSuggestion.source,
+        reason: amountSuggestion.reason,
+      };
+    } else if (amountSuggestion?.status === "ask") {
+      suggestedAmount = null;
+    } else {
+      suggestedAmount = localSuggestedAmount(intent.shop, location, visits);
+    }
+  }
   addTrace(trace, "merchant_profile", "Tra hồ sơ quầy", "Người nhận đã đăng ký của " + intent.shop.name + " là " + mask(intent.shop.payee) + ".");
   if (intent.invoice) {
     addTrace(trace, "amount_source", "Lấy số tiền hóa đơn", money(intent.invoice.amount) + " từ hóa đơn " + intent.invoice.code + ".");
   } else {
     addTrace(trace, "amount_source", "Chuẩn bị lựa chọn số tiền", suggestions.length ? "Có " + suggestions.length + " mức từng trả tại quầy." : "Để khách nhập số tiền lần mua này.");
+    if (suggestedAmount) {
+      const title = suggestedAmount.source === "gemini" ? "Gemini đề xuất số tiền" : "Đề xuất số tiền";
+      addTrace(trace, "suggest_amount", title, `Đề xuất ${money(suggestedAmount.amount)} — ${suggestedAmount.reason} Khách vẫn có thể sửa.`);
+    } else if (amountSuggestion?.status === "ask") {
+      addTrace(trace, "suggest_amount", "Gemini hỏi số tiền", amountSuggestion.reason);
+    }
   }
   return {
     status: "identified",
@@ -380,6 +472,7 @@ function suggestion(state, intent, input, trace) {
     invoice: intent.invoice ? publicInvoice(intent.invoice) : null,
     source: intent.source,
     amounts: suggestions,
+    suggestedAmount,
     trace,
   };
 }
@@ -1073,6 +1166,9 @@ export async function handle(request, store, assets, env = {}) {
     if (route === "/api/session/new") return json(sessionOverview(freshSession(), env), 200, cookie);
     const locationChoice = route === "/api/agent/suggest" || (route === "/api/agent/check" && !externalScan(input.qr))
       ? await geminiLocationChoice(input, env) : null;
+    const amountChoice = route === "/api/agent/suggest"
+      ? await geminiAmountChoice((await store.read(session)).state, input, locationChoice, env)
+      : null;
     const now = Date.now();
 
     const result = await transact(store, session, async (state) => {
@@ -1081,7 +1177,7 @@ export async function handle(request, store, assets, env = {}) {
           const trace = [];
           const choice = resolveIntent(state, input, trace, locationChoice);
           state.draft = null;
-          return suggestion(state, choice, input, trace);
+          return suggestion(state, choice, input, trace, amountChoice);
         }
         case "/api/agent/check":
           state.draft = null;

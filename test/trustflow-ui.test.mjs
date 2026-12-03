@@ -22,4 +22,6 @@ test("exposes merchant-issued intents and an auditable TrustOps surface", () => 
   assert.match(app, /tamperSignature/);
   assert.match(app, /function engineSwitch\(/);
   assert.match(app, /data-action="set-engine"/);
+  assert.match(app, /class="suggested-amount"/);
+  assert.match(app, /suggestion\.suggestedAmount/);
 });

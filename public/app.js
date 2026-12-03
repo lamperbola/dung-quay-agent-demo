@@ -60,7 +60,7 @@ const root = document.querySelector("#app");
 
   const state = {
     page: "checkout", data: null, scenarioId: featuredScenario, mode: "sample", stage: 1,
-    location: null, manual: "", order: "", orderInput: "", amount: "",
+    location: null, manual: "", order: "", orderInput: "", amount: "", amountAuto: false,
     locationAllowed: preference("location", true), historyAllowed: preference("history", true),
     engine: "local",
     suggestion: null, sample: null, invoiceQrSample: "invoice", uploaded: null, pastedQr: "", result: null, receipt: null,
@@ -142,7 +142,14 @@ const root = document.querySelector("#app");
     editPayment();
     state.suggestion = await api("agent/suggest", input());
     state.trace = state.suggestion.trace;
-    if (state.suggestion.merchant?.id !== previous || state.suggestion.invoice) state.amount = "";
+    if (state.suggestion.invoice) {
+      state.amount = "";
+      state.amountAuto = false;
+    } else if (state.suggestion.merchant?.id !== previous || !state.amount || state.amountAuto) {
+      const proposed = state.suggestion.suggestedAmount?.amount;
+      state.amount = proposed ? String(proposed) : "";
+      state.amountAuto = Boolean(proposed);
+    }
     await loadSample();
   }
 
@@ -158,6 +165,7 @@ const root = document.querySelector("#app");
     state.order = choice.order || "";
     state.orderInput = state.order;
     state.amount = "";
+    state.amountAuto = false;
     state.uploaded = null;
     state.activeIntent = null;
     await suggest();
@@ -351,6 +359,7 @@ const root = document.querySelector("#app");
     if (item.tool === "payment_intent") return /chưa đủ căn cứ/i.test(msg) ? "bad" : "good";
     if (["request_context", "request_amount", "request_review"].includes(item.tool)) return "warn";
     if (item.tool === "parse_qr" && /lỗi|chưa|ngoài|không khớp/i.test(msg)) return "warn";
+    if (item.tool === "suggest_amount") return /hỏi số tiền/i.test(item.title || "") ? "warn" : "good";
     if (["create_preview", "record_once"].includes(item.tool)) return "good";
     return "neutral";
   }
@@ -372,15 +381,18 @@ const root = document.querySelector("#app");
       : shop
         ? { tone: "good", detail: ({ ranked: "Đề xuất theo vị trí", manual: "Khách chọn quầy", invoice: "Khớp phiếu thu ngân" })[source] || shop.name }
         : { tone: "neutral", detail: "Chưa xác định quầy" };
+    const suggestedAmt = context.suggestedAmount || state.suggestion?.suggestedAmount;
     const step2 = invoice
       ? { tone: "good", detail: `Hóa đơn ${invoice.code}` }
       : state.result && trace.some((item) => item.tool === "request_context")
         ? { tone: "warn", detail: "Thiếu phiếu thu ngân" }
         : state.result && trace.some((item) => item.tool === "request_amount")
           ? { tone: "warn", detail: "Chờ nhập số tiền" }
-          : shop
-            ? { tone: "good", detail: "Hồ sơ quầy (QR tĩnh)" }
-            : { tone: "neutral", detail: "Chờ xác định quầy" };
+          : suggestedAmt
+            ? { tone: "good", detail: `Đề xuất ${money(suggestedAmt.amount)}` }
+            : shop
+              ? { tone: "good", detail: "Hồ sơ quầy (QR tĩnh)" }
+              : { tone: "neutral", detail: "Chờ xác định quầy" };
     const step3 = !state.result
       ? { tone: "neutral", detail: "Chờ kiểm tra QR" }
       : state.result.status === "match"
@@ -435,6 +447,9 @@ const root = document.querySelector("#app");
     if (context.source === "manual") signals.push("Quầy bạn chọn · " + context.merchant.name);
     if (context.invoice) signals.push("Phiếu " + context.invoice.code + " · " + money(context.invoice.amount));
     if (context.amounts?.length) signals.push("Lịch sử mẫu · " + context.amounts.map((item) => money(item.amount)).join(", "));
+    if (context.suggestedAmount) {
+      signals.push(`Đề xuất số tiền · ${money(context.suggestedAmount.amount)} (${context.suggestedAmount.source === "gemini" ? "Gemini" : "Cục bộ"})`);
+    }
     if (context.paymentQr) signals.push(context.paymentQr.format + (context.paymentQr.crc ? " · CRC khớp" : ""));
     if (!context.invoice && state.result?.fields?.length && context.paymentQr && state.order) signals.push("Phiếu " + state.order);
     if (context.agentRun?.length && state.activeIntent) {
@@ -468,10 +483,14 @@ const root = document.querySelector("#app");
       reason = context.message;
       next = "Đối chiếu dòng bị đánh dấu với thu ngân và quét lại QR."; tone = "bad";
     } else if (context.status === "identified") {
-      title = context.source === "ranked" ? "Đề xuất " + context.merchant.name : "Đã xác định " + context.merchant.name;
-      reason = { ranked: "Vị trí đủ rõ để đề xuất quầy.", manual: "Dùng hồ sơ của quầy bạn vừa chọn.", invoice: "Mã trên phiếu khớp hóa đơn của thu ngân." }[context.source];
+      const amt = context.suggestedAmount;
+      title = (context.source === "ranked" ? "Đề xuất " : "Đã xác định ") + context.merchant.name
+        + (amt ? " · " + money(amt.amount) : "");
+      reason = amt ? amt.reason
+        : { ranked: "Vị trí đủ rõ để đề xuất quầy.", manual: "Dùng hồ sơ của quầy bạn vừa chọn.", invoice: "Mã trên phiếu khớp hóa đơn của thu ngân." }[context.source];
       next = state.mode === "intent" && !state.activeIntent ? "Lấy QR từ thu ngân rồi bấm Kiểm tra QR." :
-        context.invoice ? "Kiểm tra QR với hồ sơ quầy và hóa đơn." : "Kiểm tra QR và chọn số tiền của lần mua."; tone = "neutral";
+        context.invoice ? "Kiểm tra QR với hồ sơ quầy và hóa đơn." :
+        amt ? `Kiểm tra mức ${money(amt.amount)} đã điền sẵn (có thể sửa) rồi bấm Kiểm tra QR.` : "Kiểm tra QR và chọn số tiền của lần mua."; tone = "neutral";
     } else {
       title = context.status === "needs_context" ? "Cần xác định quầy" : "Cần xác minh thêm";
       reason = context.prompt || context.message;
@@ -481,8 +500,8 @@ const root = document.querySelector("#app");
         trace.some((item) => item.tool === "request_context") ? "Tra phiếu thu ngân rồi kiểm tra lại QR." : "Kiểm tra lại mã tại quầy."; tone = "warn";
     }
     const engine = context.policy ? "TrustFlow Policy" :
-      trace.some((item) => item.tool === "gemini") ? "Tham khảo Gemini" :
-      trace.some((item) => item.tool === "local_ranker") ? "Xếp hạng cục bộ" : "";
+      (trace.some((item) => item.tool === "gemini") || context.suggestedAmount?.source === "gemini") ? "Tham khảo Gemini" :
+      (trace.some((item) => item.tool === "local_ranker") || context.suggestedAmount?.source === "local_ranker") ? "Xếp hạng cục bộ" : "";
     return `<section class="agent-decision ${tone}" aria-labelledby="decision-heading">
       <div class="decision-head">${icon("workflow")}<h2 id="decision-heading">Agent xử lý thế nào?</h2>
         ${engine ? `<span class="tag neutral">${escape(engine)}</span>` : ""}</div>
@@ -567,7 +586,8 @@ const root = document.querySelector("#app");
         <div><h3>Quầy và số tiền</h3>
           <strong>${escape(shop?.name ?? "Chờ thông tin từ khách")}</strong>
           <p>${invoice ? `Hóa đơn ${escape(invoice.code)} · ${money(invoice.amount)}`
-            : shop ? (context.amounts.length ? "Chọn mức từng trả hoặc nhập số tiền." : "Nhập số tiền của lần mua này.")
+            : shop ? (context.suggestedAmount ? `Đề xuất ${money(context.suggestedAmount.amount)} (${context.suggestedAmount.source === "gemini" ? "Gemini" : "cục bộ"}) · Khách có thể sửa.`
+              : context.amounts.length ? "Chọn mức từng trả hoặc nhập số tiền." : "Nhập số tiền của lần mua này.")
             : "Dùng mã trên phiếu hoặc chọn đúng quầy."}</p>
         </div>
       </div>
@@ -687,8 +707,15 @@ const root = document.querySelector("#app");
       ${paidInvoice() ? cashierSlip(paidInvoice()) : ""}
       ${ready && suggestion.invoice ? `<div class="invoice-amount"><div><span>Số tiền cần trả</span><br><strong>${money(suggestion.invoice.amount)}</strong></div><span>Hóa đơn ${escape(suggestion.invoice.code)}</span></div>`
         : ready ? `<div class="choices">
+          ${suggestion.suggestedAmount ? `<div class="suggested-amount">
+            <div class="suggested-amount-head">
+              <span class="tag">${suggestion.suggestedAmount.source === "gemini" ? `${icon("spark")} Gemini đề xuất` : "Agent đề xuất"}</span>
+              <strong>${money(suggestion.suggestedAmount.amount)}</strong>
+            </div>
+            <p>${escape(suggestion.suggestedAmount.reason)} Đã điền sẵn, bạn vẫn có thể chỉnh sửa.</p>
+          </div>` : ""}
           ${suggestion.amounts.length ? '<p class="field-label">Mức từng trả tại quầy</p>' : ""}
-          <div class="picks">${suggestion.amounts.map((item) => `<button type="button" class="amount-pick" data-action="set-amount" data-value="${item.amount}" aria-pressed="${state.amount === String(item.amount)}">${money(item.amount)}<span>Đã trả ${item.count} lần</span></button>`).join("")}</div>
+          <div class="picks">${suggestion.amounts.map((item) => `<button type="button" class="amount-pick" data-action="set-amount" data-value="${item.amount}" aria-pressed="${state.amount === String(item.amount)}"><span class="amount-pick-top">${money(item.amount)}${suggestion.suggestedAmount?.amount === item.amount ? '<em class="pick-badge">Đề xuất</em>' : ""}</span><span>Đã trả ${item.count} lần</span></button>`).join("")}</div>
           <label class="control" for="payment-amount">Số tiền của lần mua này
             <input id="payment-amount" type="number" min="1" max="10000000" step="1" inputmode="numeric" placeholder="Nhập hoặc chọn số tiền (₫)" value="${escape(state.amount)}">
           </label>
@@ -1024,6 +1051,7 @@ const root = document.querySelector("#app");
   root.addEventListener("input", (event) => {
     if (event.target.id === "payment-amount") {
       state.amount = event.target.value;
+      state.amountAuto = false;
       root.querySelectorAll(".amount-pick").forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.value === state.amount)));
     }
     if (event.target.id === "order-code") {
@@ -1165,6 +1193,7 @@ const root = document.querySelector("#app");
         break;
       case "set-amount":
         state.amount = value;
+        state.amountAuto = false;
         render();
         break;
       case "check":
