@@ -17,7 +17,7 @@
 
 1. Chọn kịch bản **Hai quầy cùng giá 35.000 ₫** (vị trí **Giữa hai quầy sảnh A · ±18 m**). Vì *Cơm Góc Sân* và *Bún Quầy 02* cùng nằm trong vùng sai số, agent không tự chọn mà hỏi thêm mã trên phiếu hoặc lựa chọn của khách.
 2. Bấm **Tra mã trên phiếu** để nhập phiếu mẫu `B-3502` (hoặc gõ `B-3502` vào ô **Mã trên phiếu** rồi bấm **Tra mã**). Agent xác định **Bún Quầy 02** và lấy **35.000 ₫** từ hóa đơn thu ngân.
-3. Trong mục **Mã QR**, ở **QR mẫu trên cùng hóa đơn**, chọn **QR lệch người nhận (mẫu)** rồi bấm **Kiểm tra QR**. Màn hình báo **Không khớp** và đánh dấu chênh lệch ở dòng **Người nhận**.
+3. Trong mục **Mã QR**, ở **QR mẫu trên cùng hóa đơn**, chọn **QR lệch người nhận (mẫu)** rồi bấm **Kiểm tra QR**. Màn hình báo **Không khớp**, đánh dấu chênh lệch ở dòng **Người nhận** và mở khung **Trợ lý gợi ý xử lý** (`advisory-only`) chẩn đoán lỗi, hỏi lại người dùng và cho phép chọn đổi sang QR hóa đơn hợp lệ để kiểm tra lại.
 4. Bấm **Kiểm tra lại**, đổi sang **QR hóa đơn**, rồi bấm **Kiểm tra QR**. Khi thấy **Khớp**, đối chiếu thông tin trong **Bản xem trước** rồi bấm **Xác nhận giao dịch mô phỏng**, sau đó chọn **Xem sổ giao dịch** để xem bản ghi của `B-3502`.
 
 ## 3. Thử luồng TrustFlow (QR có chữ ký `QTF1` và `TrustOps`)

@@ -393,6 +393,8 @@ select {
 .remediation-opt-top strong { font-size: .88rem; color: var(--ink); }
 .remediation-opt small { color: var(--muted); font-size: .79rem; line-height: 1.38; }
 .remediation-foot { margin: 0; font-size: .76rem; color: var(--muted); border-top: 1px solid #f0e1eb; padding-top: .48rem; }
+.field-hint { margin: .25rem 0 0; font-size: .78rem; color: var(--warn); }
+.field-hint[hidden] { display: none; }
 .error { padding: .65rem .8rem; margin-bottom: .75rem; border-radius: 9px; border: 1px solid #f2ced6; color: var(--bad); background: var(--bad-bg); font-size: .9rem; }
 .compare { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .compare-row { display: grid; grid-template-columns: .72fr 1fr 1fr; gap: .45rem; padding: .48rem .55rem; font-size: .86rem; }

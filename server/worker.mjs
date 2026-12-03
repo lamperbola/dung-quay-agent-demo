@@ -144,6 +144,7 @@ function publicCase(record) {
     intentId: record.intentId,
     merchantId: record.merchantId,
     order: record.order,
+    attemptedOrder: record.attemptedOrder ?? null,
     status: record.status,
     policy: record.policy,
     agentRun: record.agentRun,
@@ -403,9 +404,12 @@ function localRemediationAdvice(state, record, options, geminiUnavailable = fals
       : `Bạn xác nhận giữ nguyên Safety Hold cho hồ sơ ${record.id} và kiểm tra lại mã QR tại quầy chứ?`;
     recommendedAction = pick("reissue_intent");
   } else if (reasons.includes("INTENT_MISMATCH")) {
-    diagnosis = `Mã QR đã ký thuộc hóa đơn ${record.order} nhưng đang được quét cùng một phiếu/quầy khác nên dữ liệu không khớp.`;
-    proposedFix = `Giữ chặn lượt quét lệch hiện tại, đề nghị khách kiểm tra lại mã in trên phiếu rồi đối chiếu đúng QR tương ứng với hóa đơn của khách.`;
-    followUpQuestion = `Bạn muốn hướng dẫn khách kiểm tra lại mã trên phiếu ở màn Thanh toán, giữ nguyên Safety Hold, hay phát hành lại QR mới cho hóa đơn ${record.order}?`;
+    const slipNote = record.attemptedOrder && record.attemptedOrder !== record.order
+      ? `phiếu ${record.attemptedOrder}`
+      : "một phiếu/quầy khác";
+    diagnosis = `Mã QR đã ký thuộc hóa đơn ${record.order} nhưng đang được quét cùng ${slipNote} nên dữ liệu không khớp.`;
+    proposedFix = `Giữ chặn lượt quét lệch hiện tại, đề nghị khách kiểm tra lại mã in trên ${slipNote} rồi đối chiếu đúng QR tương ứng với hóa đơn của khách.`;
+    followUpQuestion = `Bạn muốn hướng dẫn khách đối chiếu lại ${slipNote} ở màn Thanh toán, giữ nguyên Safety Hold, hay phát hành lại QR mới cho hóa đơn ${record.order}?`;
     recommendedAction = pick("recheck_slip");
   } else if (reasons.includes("INTENT_EXPIRED")) {
     diagnosis = `Payment Intent cho hóa đơn ${record.order} đã quá thời hạn hiệu lực 5 phút nên không thể mở bản xem trước.`;
@@ -464,6 +468,7 @@ async function geminiRemediationAdvice(state, input, now, env) {
   const evidence = {
     caseId: record.id,
     order: record.order,
+    attemptedOrder: record.attemptedOrder ?? null,
     merchant: shopName,
     caseStatus: record.status,
     policyDecision: record.policy?.decision ?? "HOLD",
@@ -501,6 +506,235 @@ async function geminiRemediationAdvice(state, input, now, env) {
   }
   return {
     mode: "gemini",
+    advice: {
+      source: "gemini",
+      authority: "advisory-only",
+      geminiFallback: false,
+      diagnosis,
+      proposedFix,
+      followUpQuestion,
+      recommendedAction: parsed.recommendedAction,
+      options,
+    },
+  };
+}
+
+function allowedCheckoutFixOptions(state, input) {
+  const scenarioObj = scenarios.find((item) => item.id === input.scenarioId) ?? null;
+  const orderCode = normalizeOrder(input.order);
+  const openInvoice = orderCode ? state.invoices.find((item) => item.code === orderCode && item.status === "open") : null;
+  const expectedOrder = scenarioObj?.expectedOrder ? normalizeOrder(scenarioObj.expectedOrder) : "";
+  const openExpected = expectedOrder ? state.invoices.find((item) => item.code === expectedOrder && item.status === "open") : null;
+  const hasHoldCase = Boolean(input.policy?.decision === "HOLD" && input.hasCase);
+  const fields = Array.isArray(input.fields) ? input.fields : [];
+  const hasPendingInvoice = fields.some((item) => item?.status === "pending" && /mã đơn|số tiền/i.test(item.label || ""));
+  const message = String(input.message || "");
+  const missingAmount = /chọn một mức từng trả|nhập số tiền/i.test(message);
+  const isExternalReview = Boolean(input.paymentQr && input.status === "needs_review");
+  const isExternalUnsupported = !input.paymentQr && /ngoài định dạng|chưa hỗ trợ|liên kết/i.test(message);
+
+  const options = [];
+  if (hasHoldCase) {
+    options.push({
+      id: "open_trustops",
+      label: "Mở hồ sơ TrustOps để xem AI chẩn đoán & xử lý HOLD",
+      description: "Chuyển sang màn TrustOps để xem Agent Run, dấu vết sự kiện và xác nhận khóa mã lỗi hoặc cấp QR mới.",
+    });
+  }
+  if (!orderCode && openExpected && (hasPendingInvoice || input.scenarioId === "missing-slip")) {
+    options.push({
+      id: "lookup_slip",
+      label: `Tra mã phiếu ${openExpected.code} & kiểm tra lại QR`,
+      description: `Lấy số tiền độc lập từ hóa đơn thu ngân ${openExpected.code} (${money(openExpected.amount)}) rồi đối chiếu lại QR.`,
+      order: openExpected.code,
+    });
+  }
+  if (openInvoice && !hasHoldCase && (input.status === "mismatch" || /CRC|liên kết|định dạng|chưa hỗ trợ/i.test(message))) {
+    options.push({
+      id: "switch_invoice_qr",
+      label: `Đổi sang QR hóa đơn hợp lệ (${openInvoice.code}) & kiểm tra lại`,
+      description: `Bỏ mã QR bị lỗi/lệch hiện tại và lấy đúng QR hóa đơn ${openInvoice.code} (${money(openInvoice.amount)}) từ thu ngân để đối chiếu lại.`,
+      order: openInvoice.code,
+    });
+  }
+  if (missingAmount) {
+    options.push({
+      id: "enter_amount",
+      label: "Quay lại chọn mức gợi ý hoặc nhập số tiền",
+      description: "Mở lại bước 1 và đặt con trỏ vào ô số tiền để chọn mức tham khảo hoặc nhập số tiền cần trả.",
+    });
+  }
+  if (isExternalReview || isExternalUnsupported) {
+    options.push({
+      id: "verify_external",
+      label: "Tạm dừng & tự đối chiếu trên ứng dụng ngân hàng/MoMo",
+      description: "Không mở bản xem trước trong bản demo; ghi nhận tạm dừng để bạn kiểm tra trực tiếp chủ tài khoản với thu ngân.",
+    });
+  }
+  options.push({
+    id: "edit_payment",
+    label: "Quay lại bước 1 để chỉnh quầy, phiếu hoặc quét QR khác",
+    description: "Quay về màn hình nhập thông tin để chọn lại quầy, sửa mã phiếu hoặc quét một mã QR khác.",
+  });
+  return options;
+}
+
+function localCheckoutFixAdvice(state, input, options, geminiUnavailable = false) {
+  const ids = options.map((item) => item.id);
+  const pick = (preferred) => (ids.includes(preferred) ? preferred : ids[0]);
+  const orderCode = normalizeOrder(input.order);
+  const fields = Array.isArray(input.fields) ? input.fields : [];
+  const mismatchLabels = fields.filter((item) => item?.status === "mismatch").map((item) => item.label);
+  const message = String(input.message || "");
+  const reasons = input.policy?.reasonCodes ?? [];
+
+  let diagnosis = message || "Thông tin đọc từ mã QR hiện chưa đủ căn cứ khớp với hồ sơ quầy hoặc hóa đơn.";
+  let proposedFix = "Tạm dừng trước khi xác nhận, đối chiếu lại phiếu thu ngân và quét lại mã QR hợp lệ tại quầy.";
+  let followUpQuestion = "Bạn muốn áp dụng phương án xử lý nào dưới đây để tiếp tục an toàn?";
+  let recommendedAction = pick("edit_payment");
+
+  if (input.policy?.decision === "HOLD") {
+    const why = reasons.includes("INTENT_SIGNATURE_INVALID")
+      ? "Chữ ký HMAC trên Payment Intent QR không khớp bản ghi đã phát hành."
+      : reasons.includes("INTENT_MISMATCH")
+        ? "Payment Intent QR thuộc một hóa đơn khác với phiếu bạn đang thanh toán."
+        : "Yêu cầu thanh toán có chữ ký đang ở trạng thái tạm giữ an toàn (HOLD).";
+    diagnosis = why;
+    proposedFix = "Không tiếp tục xác nhận trên mã này; mở hồ sơ TrustOps để rà soát lỗi, khóa mã cũ và cấp mã mới nếu cần.";
+    followUpQuestion = "Bạn có muốn mở hồ sơ TrustOps ngay để xem đề xuất xử lý chi tiết cho trường hợp tạm giữ này không?";
+    recommendedAction = pick("open_trustops");
+  } else if (ids.includes("lookup_slip")) {
+    const slipOpt = options.find((item) => item.id === "lookup_slip");
+    diagnosis = "Mã QR chứa thông tin hóa đơn nhưng phiên hiện tại chưa có phiếu thu ngân để đối chiếu độc lập.";
+    proposedFix = `Tra mã phiếu ${slipOpt.order} từ thu ngân để lấy số tiền gốc rồi kiểm tra lại mã QR.`;
+    followUpQuestion = `Bạn có đang cầm phiếu ${slipOpt.order} không? Bạn muốn agent tra mã phiếu ${slipOpt.order} và đối chiếu lại ngay chứ?`;
+    recommendedAction = "lookup_slip";
+  } else if (input.paymentQr && input.status === "mismatch") {
+    diagnosis = `Mã ${input.paymentQr.format} ghi số tiền lệch với hóa đơn ${orderCode || "đã chọn"} nên hệ thống đã dừng trước bước xác nhận.`;
+    proposedFix = ids.includes("switch_invoice_qr")
+      ? `Không trả theo mã ${input.paymentQr.format} bị lệch giá; lấy đúng QR hóa đơn ${orderCode} từ thu ngân để đối chiếu lại.`
+      : "Không xác nhận giao dịch lệch giá; đối chiếu lại số tiền hóa đơn với thu ngân trước khi quét lại.";
+    followUpQuestion = ids.includes("switch_invoice_qr")
+      ? `Bạn muốn bỏ mã ${input.paymentQr.format} lệch giá và đổi sang QR hóa đơn hợp lệ (${orderCode}) để kiểm tra lại không?`
+      : "Bạn muốn quay lại bước 1 để đối chiếu lại hóa đơn và quét mã khác không?";
+    recommendedAction = pick("switch_invoice_qr");
+  } else if (input.paymentQr && input.status === "needs_review") {
+    diagnosis = `Đã đọc được ${input.paymentQr.format}, nhưng hồ sơ demo chưa liên kết tài khoản ngân hàng/MoMo thật để khẳng định chủ tài khoản.`;
+    proposedFix = "Tạm dừng tạo bản xem trước; kiểm tra trực tiếp tên chủ tài khoản nhận tiền với thu ngân trong ứng dụng ngân hàng hoặc MoMo.";
+    followUpQuestion = "Bạn muốn ghi nhận tạm dừng để tự đối chiếu trên ứng dụng thanh toán, hay quay lại bước 1 dùng QR hóa đơn của quầy?";
+    recommendedAction = pick("verify_external");
+  } else if (/CRC/i.test(message)) {
+    diagnosis = "Chuỗi mã QR không vượt qua kiểm tra toàn vẹn CRC nên nội dung mã có thể đã bị hỏng hoặc in sai.";
+    proposedFix = ids.includes("switch_invoice_qr")
+      ? `Bỏ mã QR bị lỗi CRC và lấy lại QR hóa đơn hợp lệ (${orderCode}) trực tiếp từ thu ngân để quét lại.`
+      : "Bỏ mã bị lỗi CRC và yêu cầu thu ngân hiển thị lại mã QR mới.";
+    followUpQuestion = ids.includes("switch_invoice_qr")
+      ? `Bạn muốn đổi sang QR hóa đơn hợp lệ (${orderCode}) từ thu ngân và kiểm tra lại ngay không?`
+      : "Bạn muốn quay lại bước 1 để quét một mã QR khác không?";
+    recommendedAction = pick("switch_invoice_qr");
+  } else if (/ngoài định dạng|chưa hỗ trợ|liên kết/i.test(message)) {
+    diagnosis = "Mã QR chứa liên kết ngoài hoặc định dạng không thuộc kênh thanh toán được hỗ trợ trong bản demo.";
+    proposedFix = ids.includes("switch_invoice_qr")
+      ? `Không truy cập liên kết lạ; đổi sang QR hóa đơn hợp lệ (${orderCode}) do thu ngân cung cấp để đối chiếu lại.`
+      : "Không mở đường dẫn ngoài; kiểm tra lại mã QR chính thức tại quầy thu ngân.";
+    followUpQuestion = ids.includes("switch_invoice_qr")
+      ? `Bạn muốn bỏ mã chứa liên kết ngoài và đổi sang QR hóa đơn hợp lệ (${orderCode}) để kiểm tra lại không?`
+      : "Bạn muốn ghi nhận tạm dừng hay quay lại bước 1 để quét mã khác?";
+    recommendedAction = pick("switch_invoice_qr");
+  } else if (input.status === "mismatch" && mismatchLabels.length) {
+    const diffText = mismatchLabels.join(", ").toLowerCase();
+    diagnosis = `Phát hiện sai lệch ở mục ${diffText} giữa dữ liệu đọc từ QR và hồ sơ/hóa đơn ${orderCode || "của quầy"}.`;
+    proposedFix = ids.includes("switch_invoice_qr")
+      ? `Không bấm xác nhận với mã bị lệch ${diffText}; đổi sang QR hóa đơn hợp lệ (${orderCode}) từ thu ngân và đối chiếu lại từng dòng.`
+      : `Không xác nhận giao dịch bị lệch ${diffText}; kiểm tra lại với thu ngân và quét đúng mã của đơn.`;
+    followUpQuestion = ids.includes("switch_invoice_qr")
+      ? `Bạn muốn đổi sang QR hóa đơn hợp lệ (${orderCode}) để đối chiếu lại thay cho mã bị lệch ${diffText} này không?`
+      : "Bạn muốn quay lại bước 1 để kiểm tra lại quầy, phiếu hoặc quét mã khác không?";
+    recommendedAction = pick("switch_invoice_qr");
+  } else if (ids.includes("enter_amount")) {
+    diagnosis = "Quầy dùng QR tĩnh chưa ghi sẵn số tiền và chưa có mức tiền bạn chọn cho lần mua này.";
+    proposedFix = "Quay lại bước 1 để chọn mức từng trả được gợi ý hoặc nhập đúng số tiền của lần mua này.";
+    followUpQuestion = "Bạn có muốn quay lại ô số tiền để nhập hoặc chọn mức đề xuất rồi kiểm tra lại QR không?";
+    recommendedAction = "enter_amount";
+  }
+
+  return {
+    source: "local_advisor",
+    authority: "advisory-only",
+    geminiFallback: geminiUnavailable,
+    diagnosis,
+    proposedFix,
+    followUpQuestion,
+    recommendedAction,
+    options,
+  };
+}
+
+async function geminiCheckoutFixAdvice(state, input, env) {
+  const engine = input.engine;
+  if (engine !== undefined && engine !== null && engine !== "" && engine !== "local" && engine !== "gemini") {
+    throw new RequestError("Chế độ tư vấn không hợp lệ.");
+  }
+  if (!["mismatch", "needs_review"].includes(input.status)) {
+    throw new RequestError("Chỉ kết quả bị lệch hoặc cần xác minh mới cần đề xuất xử lý.", 409);
+  }
+  const options = allowedCheckoutFixOptions(state, input);
+  if (engine === "local") return { mode: "local", advice: null, options };
+  const key = env.GEMINI_API_KEY?.trim();
+  if (!key) return { mode: "local", advice: null, options };
+  const models = geminiModels(env);
+  if (!models) return { mode: "gemini_unavailable", advice: null, options };
+
+  const allowedIds = options.map((item) => item.id);
+  const evidence = {
+    scenarioId: typeof input.scenarioId === "string" ? input.scenarioId.slice(0, 40) : null,
+    status: input.status,
+    order: normalizeOrder(input.order) || null,
+    merchant: shopById(input.merchantId)?.name ?? null,
+    message: String(input.message || "").slice(0, 220),
+    mismatchedFields: (Array.isArray(input.fields) ? input.fields : [])
+      .filter((item) => item && item.status !== "match")
+      .slice(0, 6)
+      .map((item) => ({
+        label: String(item.label || "").slice(0, 40),
+        expected: String(item.expected || "").slice(0, 60),
+        observed: String(item.observed || "").slice(0, 60),
+        status: String(item.status || "").slice(0, 20),
+      })),
+    externalQrFormat: input.paymentQr?.format ? String(input.paymentQr.format).slice(0, 60) : null,
+    policyDecision: input.policy?.decision ?? null,
+    reasonCodes: Array.isArray(input.policy?.reasonCodes) ? input.policy.reasonCodes.slice(0, 6) : [],
+    allowedActions: options.map(({ id, label }) => ({ id, label })),
+  };
+  const instruction =
+    "You are an advisory-only payment verification assistant helping a customer in a simulated QR payment demo. " +
+    "Explain the detected QR/invoice issue calmly and neutrally in Vietnamese (never accuse fraud without proof), " +
+    "propose a concrete safe fix (never tell the user to ignore a mismatch or bypass Safety Hold), " +
+    "and ask a direct confirmation question back to the user so they choose one of allowedActions. " +
+    "Keep diagnosis under 200 chars, proposedFix under 240 chars, and followUpQuestion under 210 chars.";
+
+  const parsed = await callGeminiJson(key, models, instruction, evidence, {
+    type: "OBJECT",
+    required: ["diagnosis", "proposedFix", "followUpQuestion", "recommendedAction"],
+    properties: {
+      diagnosis: { type: "STRING" },
+      proposedFix: { type: "STRING" },
+      followUpQuestion: { type: "STRING" },
+      recommendedAction: { type: "STRING", enum: allowedIds },
+    },
+  });
+  if (!parsed || !allowedIds.includes(parsed.recommendedAction)) {
+    return { mode: "gemini_unavailable", advice: null, options };
+  }
+  const diagnosis = String(parsed.diagnosis ?? "").trim().slice(0, 240);
+  const proposedFix = String(parsed.proposedFix ?? "").trim().slice(0, 280);
+  const followUpQuestion = String(parsed.followUpQuestion ?? "").trim().slice(0, 240);
+  if (!diagnosis || !proposedFix || !followUpQuestion) {
+    return { mode: "gemini_unavailable", advice: null, options };
+  }
+  return {
+    mode: "gemini",
+    options,
     advice: {
       source: "gemini",
       authority: "advisory-only",
@@ -884,19 +1118,28 @@ async function checkPaymentIntent(state, context, intent, qr, trace, now, env) {
     : "HOLD: không tạo bản xem trước; cần xác minh hoặc hành động của con người.");
   if (caseRecord) {
     const reviewedHold = caseRecord.status === "reviewed";
-    caseRecord.policy = policy;
-    caseRecord.agentRun = agentRun;
-    if (reviewedHold) {
-      addCaseEvent(caseRecord, "POST_REVIEW_RETRY_BLOCKED", "Payment Orchestrator",
-        "Payment Intent vẫn bị giữ theo quyết định TrustOps; không tạo bản xem trước mới.", now);
+    const alreadySettled = caseRecord.status === "settled";
+    if (reasons.includes("INTENT_MISMATCH") && intent.invoice?.code && intent.invoice.code !== caseRecord.order) {
+      caseRecord.attemptedOrder = intent.invoice.code;
+    }
+    if (alreadySettled) {
+      addCaseEvent(caseRecord, "SETTLED_INTENT_REPLAY_BLOCKED", "Payment Orchestrator",
+        "Payment Intent đã hoàn tất trước đó; không mở lại bản xem trước và giữ nguyên trạng thái đã settlement.", now);
     } else {
-      caseRecord.status = decision === "ALLOW" ? "allowed" : "held";
-      addCaseEvent(
-        caseRecord, decision === "ALLOW" ? "PAYMENT_INTENT_ALLOWED" : "PAYMENT_INTENT_HELD",
-        "Payment Orchestrator", decision === "ALLOW"
-          ? "Các specialist agents đồng thuận cho phép tạo bản xem trước."
-          : "Policy Guardian giữ giao dịch trước khi tiền có thể đi.", now,
-      );
+      caseRecord.policy = policy;
+      caseRecord.agentRun = agentRun;
+      if (reviewedHold) {
+        addCaseEvent(caseRecord, "POST_REVIEW_RETRY_BLOCKED", "Payment Orchestrator",
+          "Payment Intent vẫn bị giữ theo quyết định TrustOps; không tạo bản xem trước mới.", now);
+      } else {
+        caseRecord.status = decision === "ALLOW" ? "allowed" : "held";
+        addCaseEvent(
+          caseRecord, decision === "ALLOW" ? "PAYMENT_INTENT_ALLOWED" : "PAYMENT_INTENT_HELD",
+          "Payment Orchestrator", decision === "ALLOW"
+            ? "Các specialist agents đồng thuận cho phép tạo bản xem trước."
+            : "Policy Guardian giữ giao dịch trước khi tiền có thể đi.", now,
+        );
+      }
     }
   }
 
@@ -959,8 +1202,18 @@ async function checkQr(state, input, now, locationChoice, env) {
       const invoice = state.invoices.find((item) => item.code === code);
       if (invoice) {
         const matches = paymentQr.currency === "704" && Number(paymentQr.amount) === invoice.amount;
-        const observed = paymentQr.amount + " (" + paymentQr.currency + ")";
+        const observed = paymentQr.currency === "704" && Number.isFinite(Number(paymentQr.amount))
+          ? money(Number(paymentQr.amount))
+          : paymentQr.amount + " (" + paymentQr.currency + ")";
         result.fields.push(field("Số tiền", money(invoice.amount), observed, matches ? "match" : "mismatch"));
+        if (invoice.status !== "open") {
+          result.fields.push(field("Trạng thái hóa đơn", "Chờ thanh toán", "Đã thanh toán trước đó", "mismatch"));
+          addTrace(trace, "compare_evidence", "Đối chiếu với hóa đơn thu ngân",
+            `Hóa đơn ${invoice.code} đã được ghi nhận thanh toán trước đó.`);
+          result.status = "mismatch";
+          result.message = `Hóa đơn ${invoice.code} đã được thanh toán trước đó. Không cần thanh toán lại.`;
+          return result;
+        }
         addTrace(trace, "compare_evidence", "Đối chiếu với hóa đơn thu ngân", matches
           ? `Số tiền trong QR khớp hóa đơn ${invoice.code}.`
           : `Phát hiện lệch số tiền: QR ghi ${observed}, hóa đơn ${invoice.code} là ${money(invoice.amount)}.`);
@@ -1242,15 +1495,16 @@ async function remediateHeldCase(state, input, now, env) {
       "Người dùng xác nhận giữ Safety Hold; không có giao dịch nào được giải phóng." + (note ? ` Ghi chú: ${note}` : ""), now,
     );
   } else if (action === "recheck_slip") {
-    label = "Yêu cầu khách kiểm tra lại mã trên phiếu";
-    openCheckoutOrder = record.order;
+    const slipOrder = record.attemptedOrder || record.order;
+    label = `Yêu cầu khách kiểm tra lại mã trên phiếu (${slipOrder})`;
+    openCheckoutOrder = slipOrder;
     if (wasHeld) {
       addCaseEvent(record, "HOLD_REVIEWED", "TrustOps reviewer",
         "Giữ Safety Hold cho mã QR hiện tại trước khi hướng dẫn khách đối chiếu lại phiếu.", now);
     }
     addCaseEvent(
       record, "REMEDIATION_CONFIRMED", "TrustOps reviewer",
-      `Người dùng xác nhận phương án hướng dẫn khách kiểm tra lại mã đơn trên phiếu.` + (note ? ` Ghi chú: ${note}` : ""), now,
+      `Người dùng xác nhận phương án hướng dẫn khách kiểm tra lại mã đơn trên phiếu (${slipOrder}).` + (note ? ` Ghi chú: ${note}` : ""), now,
     );
   } else if (action === "reissue_intent") {
     label = `Khóa mã lỗi & phát hành Payment Intent mới cho ${record.order}`;
@@ -1456,6 +1710,9 @@ export async function handle(request, store, assets, env = {}) {
     const remediationOutcome = route === "/api/ops/cases/advise"
       ? await geminiRemediationAdvice((await store.read(session)).state, input, now, env)
       : null;
+    const checkoutFixOutcome = route === "/api/agent/advise-fix"
+      ? await geminiCheckoutFixAdvice((await store.read(session)).state, input, env)
+      : null;
 
     const result = await transact(store, session, async (state) => {
       switch (route) {
@@ -1468,6 +1725,16 @@ export async function handle(request, store, assets, env = {}) {
         case "/api/agent/check":
           state.draft = null;
           return checkQr(state, input, now, locationChoice, env);
+        case "/api/agent/advise-fix": {
+          const options = checkoutFixOutcome?.options ?? allowedCheckoutFixOptions(state, input);
+          const advice = checkoutFixOutcome?.advice
+            ? { ...checkoutFixOutcome.advice, options }
+            : localCheckoutFixAdvice(state, input, options, checkoutFixOutcome?.mode === "gemini_unavailable");
+          if (!options.some((item) => item.id === advice.recommendedAction)) {
+            advice.recommendedAction = options[0]?.id ?? "edit_payment";
+          }
+          return { advice };
+        }
         case "/api/agent/confirm":
           return confirm(state, input, now);
         case "/api/cashier/invoices": {

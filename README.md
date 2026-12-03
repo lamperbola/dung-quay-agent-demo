@@ -60,7 +60,7 @@ python -B -m python_backend.app
 
 Mở trình duyệt tại `http://127.0.0.1:8788`. Dữ liệu phiên demo được lưu tại `.data/dung-quay-python.sqlite3` (có thể đổi bằng `--port` và `--database`).
 
-Chạy bộ kiểm thử Python (18 ca kiểm thử, tự mô phỏng phản hồi Gemini nên không cần API key):
+Chạy bộ kiểm thử Python (19 ca kiểm thử, tự mô phỏng phản hồi Gemini nên không cần API key):
 
 ```bash
 python -B -m unittest discover -s python_backend/tests -v
@@ -85,8 +85,8 @@ Nếu không đặt `GEMINI_API_KEY`, ứng dụng vẫn chạy ở chế độ 
 ### Kiểm thử & đóng gói tài nguyên
 
 ```bash
-npm test                                                    # 18 ca kiểm thử cho bản Node.js
-python -B -m unittest discover -s python_backend/tests -v   # 18 ca kiểm thử cho bản Python
+npm test                                                    # 19 ca kiểm thử cho bản Node.js
+python -B -m unittest discover -s python_backend/tests -v   # 19 ca kiểm thử cho bản Python
 npm run build                                               # Sao chép tài nguyên tĩnh ra dist/
 ```
 
@@ -125,7 +125,7 @@ Dự án chỉ cài **2 thư viện npm** (không có thư viện phụ thuộc 
 ### 3. Công cụ AI đã dùng (AI Tools Used)
 
 - **Trong ứng dụng (Runtime):**
-  - **Google Gemini API** (mặc định `gemini-3.5-flash-lite`, dự phòng `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.1-flash-lite`): hỗ trợ chọn quầy từ dữ liệu vị trí ẩn danh (`counter_1`, `counter_2`…), gợi ý số tiền tham khảo khi chưa có hóa đơn thu ngân, và tư vấn chẩn đoán lỗi / đề xuất phương án xử lý kèm câu hỏi xác nhận lại người dùng trong **TrustOps** (`advisory-only`).
+  - **Google Gemini API** (mặc định `gemini-3.5-flash-lite`, dự phòng `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.1-flash-lite`): hỗ trợ chọn quầy từ dữ liệu vị trí ẩn danh (`counter_1`, `counter_2`…), gợi ý số tiền tham khảo khi chưa có hóa đơn thu ngân, tư vấn cách xử lý khi QR/hóa đơn bị lệch ở màn **Thanh toán** (`POST /api/agent/advise-fix`) và chẩn đoán lỗi kèm câu hỏi xác nhận lại người dùng trong **TrustOps** (`advisory-only`).
 - **Hỗ trợ trong quá trình phát triển (Development):**
   - **OpenAI Codex** và **Google Antigravity**: hỗ trợ lập trình giao diện/backend, viết ca kiểm thử tự động, kiểm tra hiển thị bằng Playwright, cấu hình triển khai AWS và biên soạn tài liệu.
 
@@ -156,7 +156,7 @@ demo-thanh-toan-dung-quay/
 │   ├── assets.mjs          # Nạp tài nguyên tĩnh và 2 thư viện QR cho trình duyệt
 │   └── build.mjs           # Sao chép tài nguyên tĩnh ra dist/
 ├── python_backend/         # Bản backend Python + SQLite (app, agent, gemini, payment_qr, store)
-│   └── tests/test_api.py   # 18 ca kiểm thử cho bản Python
+│   └── tests/test_api.py   # 19 ca kiểm thử cho bản Python
 ├── test/
 │   ├── agent.test.mjs      # Kiểm thử API agent, QR và TrustFlow cho bản Node.js
 │   ├── trustflow-ui.test.mjs

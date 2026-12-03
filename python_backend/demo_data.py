@@ -274,6 +274,7 @@ def public_case(record):
         "intentId": record["intentId"],
         "merchantId": record["merchantId"],
         "order": record["order"],
+        "attemptedOrder": record.get("attemptedOrder"),
         "status": record["status"],
         "policy": record["policy"],
         "agentRun": record["agentRun"],

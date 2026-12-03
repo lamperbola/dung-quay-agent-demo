@@ -13,7 +13,7 @@ from time import time_ns
 from uuid import uuid4
 
 from .demo_data import (
-    HISTORY, LOCATIONS_BY_ID, SHOPS, SHOPS_BY_ID, Shop, public_case, public_invoice, public_payment_intent,
+    HISTORY, LOCATIONS_BY_ID, SCENARIOS, SHOPS, SHOPS_BY_ID, Shop, public_case, public_invoice, public_payment_intent,
 )
 from .payment_qr import REVIEW, read_payment_qr
 
@@ -446,22 +446,31 @@ def check_payment_intent(state, context, intent, qr, trace):
          if reasons else "ALLOW: đủ căn cứ để tạo bản xem trước, chưa có tiền nào được chuyển.")
     if case_record:
         reviewed_hold = case_record["status"] == "reviewed"
-        case_record["policy"] = policy
-        case_record["agentRun"] = agent_run
-        if reviewed_hold:
+        already_settled = case_record["status"] == "settled"
+        if "INTENT_MISMATCH" in reasons and intent.invoice and intent.invoice["code"] != case_record["order"]:
+            case_record["attemptedOrder"] = intent.invoice["code"]
+        if already_settled:
             add_case_event(
-                case_record, "POST_REVIEW_RETRY_BLOCKED", "Payment Orchestrator",
-                "Payment Intent vẫn bị giữ theo quyết định TrustOps; không tạo bản xem trước mới.", now,
+                case_record, "SETTLED_INTENT_REPLAY_BLOCKED", "Payment Orchestrator",
+                "Payment Intent đã hoàn tất trước đó; không mở lại bản xem trước và giữ nguyên trạng thái đã settlement.", now,
             )
         else:
-            case_record["status"] = "held" if reasons else "allowed"
-            add_case_event(
-                case_record, "PAYMENT_INTENT_HELD" if reasons else "PAYMENT_INTENT_ALLOWED",
-                "Payment Orchestrator",
-                "Policy Guardian giữ giao dịch trước khi tiền có thể đi."
-                if reasons else "Các specialist agents đồng thuận cho phép tạo bản xem trước.",
-                now,
-            )
+            case_record["policy"] = policy
+            case_record["agentRun"] = agent_run
+            if reviewed_hold:
+                add_case_event(
+                    case_record, "POST_REVIEW_RETRY_BLOCKED", "Payment Orchestrator",
+                    "Payment Intent vẫn bị giữ theo quyết định TrustOps; không tạo bản xem trước mới.", now,
+                )
+            else:
+                case_record["status"] = "held" if reasons else "allowed"
+                add_case_event(
+                    case_record, "PAYMENT_INTENT_HELD" if reasons else "PAYMENT_INTENT_ALLOWED",
+                    "Payment Orchestrator",
+                    "Policy Guardian giữ giao dịch trước khi tiền có thể đi."
+                    if reasons else "Các specialist agents đồng thuận cho phép tạo bản xem trước.",
+                    now,
+                )
 
     fields = [field(
         "Payment Intent", f"Hóa đơn {intent.invoice['code']}" if intent.invoice else "Cần hóa đơn",
@@ -518,8 +527,20 @@ def inspect_external(state, data, raw):
     invoice = find_invoice(state, normalize_order(data.get("order"))) if "amount" in info else None
     if invoice and info.get("amount") is not None:
         matches = info.get("currency") == "704" and Decimal(info["amount"]) == Decimal(invoice["amount"])
-        observed = info["amount"] + " (" + info["currency"] + ")"
+        if info.get("currency") == "704":
+            try:
+                observed = money(int(Decimal(info["amount"]))) if Decimal(info["amount"]) == int(Decimal(info["amount"])) else f"{info['amount']} ₫"
+            except Exception:
+                observed = info["amount"] + " (" + info["currency"] + ")"
+        else:
+            observed = info["amount"] + " (" + info["currency"] + ")"
         fields.append(field("Số tiền", money(invoice["amount"]), observed, "match" if matches else "mismatch"))
+        if invoice["status"] != "open":
+            fields.append(field("Trạng thái hóa đơn", "Chờ thanh toán", "Đã thanh toán trước đó", "mismatch"))
+            note(trace, "compare_evidence", "Đối chiếu với hóa đơn thu ngân",
+                 f"Hóa đơn {invoice['code']} đã được ghi nhận thanh toán trước đó.")
+            result.update(status="mismatch", message=f"Hóa đơn {invoice['code']} đã được thanh toán trước đó. Không cần thanh toán lại.")
+            return result
         note(trace, "compare_evidence", "Đối chiếu với hóa đơn thu ngân",
              f"Số tiền trong QR khớp hóa đơn {invoice['code']}." if matches
              else f"Phát hiện lệch số tiền: QR ghi {observed}, hóa đơn {invoice['code']} là {money(invoice['amount'])}.")
@@ -786,9 +807,11 @@ def local_remediation_advice(record, options, gemini_unavailable=False):
             follow_up_question = f"Bạn xác nhận giữ nguyên Safety Hold cho hồ sơ {record['id']} và kiểm tra lại mã QR tại quầy chứ?"
         recommended_action = pick("reissue_intent")
     elif "INTENT_MISMATCH" in reasons:
-        diagnosis = f"Mã QR đã ký thuộc hóa đơn {record['order']} nhưng đang được quét cùng một phiếu/quầy khác nên dữ liệu không khớp."
-        proposed_fix = "Giữ chặn lượt quét lệch hiện tại, đề nghị khách kiểm tra lại mã in trên phiếu rồi đối chiếu đúng QR tương ứng với hóa đơn của khách."
-        follow_up_question = f"Bạn muốn hướng dẫn khách kiểm tra lại mã trên phiếu ở màn Thanh toán, giữ nguyên Safety Hold, hay phát hành lại QR mới cho hóa đơn {record['order']}?"
+        attempted = record.get("attemptedOrder")
+        slip_note = f"phiếu {attempted}" if attempted and attempted != record["order"] else "một phiếu/quầy khác"
+        diagnosis = f"Mã QR đã ký thuộc hóa đơn {record['order']} nhưng đang được quét cùng {slip_note} nên dữ liệu không khớp."
+        proposed_fix = f"Giữ chặn lượt quét lệch hiện tại, đề nghị khách kiểm tra lại mã in trên {slip_note} rồi đối chiếu đúng QR tương ứng với hóa đơn của khách."
+        follow_up_question = f"Bạn muốn hướng dẫn khách đối chiếu lại {slip_note} ở màn Thanh toán, giữ nguyên Safety Hold, hay phát hành lại QR mới cho hóa đơn {record['order']}?"
         recommended_action = pick("recheck_slip")
     elif "INTENT_EXPIRED" in reasons:
         diagnosis = f"Payment Intent cho hóa đơn {record['order']} đã quá thời hạn hiệu lực 5 phút nên không thể mở bản xem trước."
@@ -819,6 +842,182 @@ def local_remediation_advice(record, options, gemini_unavailable=False):
         "recommendedAction": recommended_action,
         "options": options,
     }
+
+
+def allowed_checkout_fix_options(state, data):
+    scenario_id = data.get("scenarioId")
+    scenario_obj = next((item for item in SCENARIOS if item["id"] == scenario_id), None)
+    order_code = normalize_order(data.get("order"))
+    open_invoice = find_invoice(state, order_code) if order_code else None
+    if open_invoice and open_invoice["status"] != "open":
+        open_invoice = None
+    expected_code = normalize_order(scenario_obj.get("expectedOrder")) if scenario_obj else ""
+    open_expected = find_invoice(state, expected_code) if expected_code else None
+    if open_expected and open_expected["status"] != "open":
+        open_expected = None
+    policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
+    has_hold_case = bool(policy.get("decision") == "HOLD" and data.get("hasCase"))
+    fields = data.get("fields") if isinstance(data.get("fields"), list) else []
+    has_pending_invoice = any(
+        isinstance(item, dict) and item.get("status") == "pending"
+        and re.search(r"mã đơn|số tiền", str(item.get("label") or ""), re.IGNORECASE)
+        for item in fields
+    )
+    message = str(data.get("message") or "")
+    missing_amount = bool(re.search(r"chọn một mức từng trả|nhập số tiền", message, re.IGNORECASE))
+    payment_qr = data.get("paymentQr") if isinstance(data.get("paymentQr"), dict) else None
+    is_external_review = bool(payment_qr and data.get("status") == "needs_review")
+    is_external_unsupported = not payment_qr and bool(re.search(r"ngoài định dạng|chưa hỗ trợ|liên kết", message, re.IGNORECASE))
+
+    options = []
+    if has_hold_case:
+        options.append({
+            "id": "open_trustops",
+            "label": "Mở hồ sơ TrustOps để xem AI chẩn đoán & xử lý HOLD",
+            "description": "Chuyển sang màn TrustOps để xem Agent Run, dấu vết sự kiện và xác nhận khóa mã lỗi hoặc cấp QR mới.",
+        })
+    if not order_code and open_expected and (has_pending_invoice or scenario_id == "missing-slip"):
+        options.append({
+            "id": "lookup_slip",
+            "label": f"Tra mã phiếu {open_expected['code']} & kiểm tra lại QR",
+            "description": f"Lấy số tiền độc lập từ hóa đơn thu ngân {open_expected['code']} ({money(open_expected['amount'])}) rồi đối chiếu lại QR.",
+            "order": open_expected["code"],
+        })
+    if open_invoice and not has_hold_case and (
+        data.get("status") == "mismatch" or bool(re.search(r"CRC|liên kết|định dạng|chưa hỗ trợ", message, re.IGNORECASE))
+    ):
+        options.append({
+            "id": "switch_invoice_qr",
+            "label": f"Đổi sang QR hóa đơn hợp lệ ({open_invoice['code']}) & kiểm tra lại",
+            "description": f"Bỏ mã QR bị lỗi/lệch hiện tại và lấy đúng QR hóa đơn {open_invoice['code']} ({money(open_invoice['amount'])}) từ thu ngân để đối chiếu lại.",
+            "order": open_invoice["code"],
+        })
+    if missing_amount:
+        options.append({
+            "id": "enter_amount",
+            "label": "Quay lại chọn mức gợi ý hoặc nhập số tiền",
+            "description": "Mở lại bước 1 và đặt con trỏ vào ô số tiền để chọn mức tham khảo hoặc nhập số tiền cần trả.",
+        })
+    if is_external_review or is_external_unsupported:
+        options.append({
+            "id": "verify_external",
+            "label": "Tạm dừng & tự đối chiếu trên ứng dụng ngân hàng/MoMo",
+            "description": "Không mở bản xem trước trong bản demo; ghi nhận tạm dừng để bạn kiểm tra trực tiếp chủ tài khoản với thu ngân.",
+        })
+    options.append({
+        "id": "edit_payment",
+        "label": "Quay lại bước 1 để chỉnh quầy, phiếu hoặc quét QR khác",
+        "description": "Quay về màn hình nhập thông tin để chọn lại quầy, sửa mã phiếu hoặc quét một mã QR khác.",
+    })
+    return options
+
+
+def local_checkout_fix_advice(data, options, gemini_unavailable=False):
+    ids = [item["id"] for item in options]
+    pick = lambda preferred: preferred if preferred in ids else ids[0]
+    order_code = normalize_order(data.get("order"))
+    fields = data.get("fields") if isinstance(data.get("fields"), list) else []
+    mismatch_labels = [str(item.get("label") or "") for item in fields if isinstance(item, dict) and item.get("status") == "mismatch"]
+    message = str(data.get("message") or "")
+    policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
+    reasons = policy.get("reasonCodes") if isinstance(policy.get("reasonCodes"), list) else []
+    payment_qr = data.get("paymentQr") if isinstance(data.get("paymentQr"), dict) else None
+
+    diagnosis = message or "Thông tin đọc từ mã QR hiện chưa đủ căn cứ khớp với hồ sơ quầy hoặc hóa đơn."
+    proposed_fix = "Tạm dừng trước khi xác nhận, đối chiếu lại phiếu thu ngân và quét lại mã QR hợp lệ tại quầy."
+    follow_up_question = "Bạn muốn áp dụng phương án xử lý nào dưới đây để tiếp tục an toàn?"
+    recommended_action = pick("edit_payment")
+
+    if policy.get("decision") == "HOLD":
+        if "INTENT_SIGNATURE_INVALID" in reasons:
+            diagnosis = "Chữ ký HMAC trên Payment Intent QR không khớp bản ghi đã phát hành."
+        elif "INTENT_MISMATCH" in reasons:
+            diagnosis = "Payment Intent QR thuộc một hóa đơn khác với phiếu bạn đang thanh toán."
+        else:
+            diagnosis = "Yêu cầu thanh toán có chữ ký đang ở trạng thái tạm giữ an toàn (HOLD)."
+        proposed_fix = "Không tiếp tục xác nhận trên mã này; mở hồ sơ TrustOps để rà soát lỗi, khóa mã cũ và cấp mã mới nếu cần."
+        follow_up_question = "Bạn có muốn mở hồ sơ TrustOps ngay để xem đề xuất xử lý chi tiết cho trường hợp tạm giữ này không?"
+        recommended_action = pick("open_trustops")
+    elif "lookup_slip" in ids:
+        slip_opt = next(item for item in options if item["id"] == "lookup_slip")
+        diagnosis = "Mã QR chứa thông tin hóa đơn nhưng phiên hiện tại chưa có phiếu thu ngân để đối chiếu độc lập."
+        proposed_fix = f"Tra mã phiếu {slip_opt['order']} từ thu ngân để lấy số tiền gốc rồi kiểm tra lại mã QR."
+        follow_up_question = f"Bạn có đang cầm phiếu {slip_opt['order']} không? Bạn muốn agent tra mã phiếu {slip_opt['order']} và đối chiếu lại ngay chứ?"
+        recommended_action = "lookup_slip"
+    elif payment_qr and data.get("status") == "mismatch":
+        fmt = payment_qr.get("format") or "QR thanh toán"
+        diagnosis = f"Mã {fmt} ghi số tiền lệch với hóa đơn {order_code or 'đã chọn'} nên hệ thống đã dừng trước bước xác nhận."
+        if "switch_invoice_qr" in ids:
+            proposed_fix = f"Không trả theo mã {fmt} bị lệch giá; lấy đúng QR hóa đơn {order_code} từ thu ngân để đối chiếu lại."
+            follow_up_question = f"Bạn muốn bỏ mã {fmt} lệch giá và đổi sang QR hóa đơn hợp lệ ({order_code}) để kiểm tra lại không?"
+        else:
+            proposed_fix = "Không xác nhận giao dịch lệch giá; đối chiếu lại số tiền hóa đơn với thu ngân trước khi quét lại."
+            follow_up_question = "Bạn muốn quay lại bước 1 để đối chiếu lại hóa đơn và quét mã khác không?"
+        recommended_action = pick("switch_invoice_qr")
+    elif payment_qr and data.get("status") == "needs_review":
+        fmt = payment_qr.get("format") or "QR thanh toán"
+        diagnosis = f"Đã đọc được {fmt}, nhưng hồ sơ demo chưa liên kết tài khoản ngân hàng/MoMo thật để khẳng định chủ tài khoản."
+        proposed_fix = "Tạm dừng tạo bản xem trước; kiểm tra trực tiếp tên chủ tài khoản nhận tiền với thu ngân trong ứng dụng ngân hàng hoặc MoMo."
+        follow_up_question = "Bạn muốn ghi nhận tạm dừng để tự đối chiếu trên ứng dụng thanh toán, hay quay lại bước 1 dùng QR hóa đơn của quầy?"
+        recommended_action = pick("verify_external")
+    elif re.search(r"CRC", message, re.IGNORECASE):
+        diagnosis = "Chuỗi mã QR không vượt qua kiểm tra toàn vẹn CRC nên nội dung mã có thể đã bị hỏng hoặc in sai."
+        if "switch_invoice_qr" in ids:
+            proposed_fix = f"Bỏ mã QR bị lỗi CRC và lấy lại QR hóa đơn hợp lệ ({order_code}) trực tiếp từ thu ngân để quét lại."
+            follow_up_question = f"Bạn muốn đổi sang QR hóa đơn hợp lệ ({order_code}) từ thu ngân và kiểm tra lại ngay không?"
+        else:
+            proposed_fix = "Bỏ mã bị lỗi CRC và yêu cầu thu ngân hiển thị lại mã QR mới."
+            follow_up_question = "Bạn muốn quay lại bước 1 để quét một mã QR khác không?"
+        recommended_action = pick("switch_invoice_qr")
+    elif re.search(r"ngoài định dạng|chưa hỗ trợ|liên kết", message, re.IGNORECASE):
+        diagnosis = "Mã QR chứa liên kết ngoài hoặc định dạng không thuộc kênh thanh toán được hỗ trợ trong bản demo."
+        if "switch_invoice_qr" in ids:
+            proposed_fix = f"Không truy cập liên kết lạ; đổi sang QR hóa đơn hợp lệ ({order_code}) do thu ngân cung cấp để đối chiếu lại."
+            follow_up_question = f"Bạn muốn bỏ mã chứa liên kết ngoài và đổi sang QR hóa đơn hợp lệ ({order_code}) để kiểm tra lại không?"
+        else:
+            proposed_fix = "Không mở đường dẫn ngoài; kiểm tra lại mã QR chính thức tại quầy thu ngân."
+            follow_up_question = "Bạn muốn ghi nhận tạm dừng hay quay lại bước 1 để quét mã khác?"
+        recommended_action = pick("switch_invoice_qr")
+    elif data.get("status") == "mismatch" and mismatch_labels:
+        diff_text = ", ".join(mismatch_labels).lower()
+        diagnosis = f"Phát hiện sai lệch ở mục {diff_text} giữa dữ liệu đọc từ QR và hồ sơ/hóa đơn {order_code or 'của quầy'}."
+        if "switch_invoice_qr" in ids:
+            proposed_fix = f"Không bấm xác nhận với mã bị lệch {diff_text}; đổi sang QR hóa đơn hợp lệ ({order_code}) từ thu ngân và đối chiếu lại từng dòng."
+            follow_up_question = f"Bạn muốn đổi sang QR hóa đơn hợp lệ ({order_code}) để đối chiếu lại thay cho mã bị lệch {diff_text} này không?"
+        else:
+            proposed_fix = f"Không xác nhận giao dịch bị lệch {diff_text}; kiểm tra lại với thu ngân và quét đúng mã của đơn."
+            follow_up_question = "Bạn muốn quay lại bước 1 để kiểm tra lại quầy, phiếu hoặc quét mã khác không?"
+        recommended_action = pick("switch_invoice_qr")
+    elif "enter_amount" in ids:
+        diagnosis = "Quầy dùng QR tĩnh chưa ghi sẵn số tiền và chưa có mức tiền bạn chọn cho lần mua này."
+        proposed_fix = "Quay lại bước 1 để chọn mức từng trả được gợi ý hoặc nhập đúng số tiền của lần mua này."
+        follow_up_question = "Bạn có muốn quay lại ô số tiền để nhập hoặc chọn mức đề xuất rồi kiểm tra lại QR không?"
+        recommended_action = "enter_amount"
+
+    return {
+        "source": "local_advisor",
+        "authority": "advisory-only",
+        "geminiFallback": gemini_unavailable,
+        "diagnosis": diagnosis,
+        "proposedFix": proposed_fix,
+        "followUpQuestion": follow_up_question,
+        "recommendedAction": recommended_action,
+        "options": options,
+    }
+
+
+def advise_checkout_fix(state, data, *, checkout_fix_outcome=None):
+    if data.get("status") not in ("mismatch", "needs_review"):
+        raise RequestError("Chỉ kết quả bị lệch hoặc cần xác minh mới cần đề xuất xử lý.", 409)
+    options = (checkout_fix_outcome or {}).get("options") or allowed_checkout_fix_options(state, data)
+    if checkout_fix_outcome and checkout_fix_outcome.get("advice"):
+        advice = {**checkout_fix_outcome["advice"], "options": options}
+    else:
+        gemini_unavailable = bool(checkout_fix_outcome and checkout_fix_outcome.get("mode") == "gemini_unavailable")
+        advice = local_checkout_fix_advice(data, options, gemini_unavailable)
+    if not any(item["id"] == advice["recommendedAction"] for item in options):
+        advice["recommendedAction"] = options[0]["id"] if options else "edit_payment"
+    return {"advice": advice}
 
 
 def advise_held_case(state, data, *, remediation_outcome=None):
@@ -893,8 +1092,9 @@ def remediate_held_case(state, data):
             f"Người dùng xác nhận giữ Safety Hold; không có giao dịch nào được giải phóng.{suffix}", now,
         )
     elif action == "recheck_slip":
-        label = "Yêu cầu khách kiểm tra lại mã trên phiếu"
-        open_checkout_order = record["order"]
+        slip_order = record.get("attemptedOrder") or record["order"]
+        label = f"Yêu cầu khách kiểm tra lại mã trên phiếu ({slip_order})"
+        open_checkout_order = slip_order
         if was_held:
             add_case_event(
                 record, "HOLD_REVIEWED", "TrustOps reviewer",
@@ -902,7 +1102,7 @@ def remediate_held_case(state, data):
             )
         add_case_event(
             record, "REMEDIATION_CONFIRMED", "TrustOps reviewer",
-            f"Người dùng xác nhận phương án hướng dẫn khách kiểm tra lại mã đơn trên phiếu.{suffix}", now,
+            f"Người dùng xác nhận phương án hướng dẫn khách kiểm tra lại mã đơn trên phiếu ({slip_order}).{suffix}", now,
         )
     elif action == "reissue_intent":
         label = f"Khóa mã lỗi & phát hành Payment Intent mới cho {record['order']}"

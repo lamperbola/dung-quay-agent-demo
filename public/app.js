@@ -65,7 +65,7 @@ const root = document.querySelector("#app");
     engine: "local",
     suggestion: null, sample: null, invoiceQrSample: "invoice", uploaded: null, pastedQr: "", result: null, receipt: null,
     lastDraft: null, receiptCount: 0, replayed: false, lastInvoice: null, lastIntent: null, activeIntent: null,
-    selectedCaseId: "", remediationNote: "", trace: [], traceOpen: true, error: "", running: false,
+    selectedCaseId: "", remediationNote: "", fixAdvice: null, fixPausedMessage: "", trace: [], traceOpen: true, error: "", running: false,
   };
 
   function scenario() {
@@ -132,6 +132,8 @@ const root = document.querySelector("#app");
   function editPayment() {
     state.stage = 1;
     state.result = null;
+    state.fixAdvice = null;
+    state.fixPausedMessage = "";
     state.receipt = null;
     state.lastDraft = null;
     state.replayed = false;
@@ -172,8 +174,15 @@ const root = document.querySelector("#app");
   }
 
   async function openInvoice(code) {
+    state.data = await api("bootstrap");
     const invoice = state.data.invoices.find((item) => item.code === code);
-    if (!invoice || invoice.status !== "open") return;
+    if (!invoice || invoice.status !== "open") {
+      state.page = "checkout";
+      state.error = invoice
+        ? `Hóa đơn ${code} đã được thanh toán trong phiên này.`
+        : `Không tìm thấy hóa đơn ${code} trong phiên hiện tại.`;
+      return;
+    }
     state.page = "checkout";
     state.scenarioId = null;
     state.manual = invoice.shop;
@@ -218,8 +227,11 @@ const root = document.querySelector("#app");
     const order = currentScenario?.intentOrder;
     if (!order) return;
     state.data = await api("bootstrap");
-    const existing = state.data.paymentIntents.find((item) => item.order === order &&
-      ["active", "held"].includes(item.status) && item.expiresAt > Date.now());
+    const validForOrder = state.data.paymentIntents
+      .filter((item) => item.order === order && ["active", "held"].includes(item.status) && item.expiresAt > Date.now());
+    const existing = validForOrder.slice().reverse().find((item) => item.status === "active")
+      ?? validForOrder[validForOrder.length - 1]
+      ?? null;
     if (!existing) await issuePaymentIntent(order);
     const active = existing ? currentIntent(existing) : state.lastIntent;
     if (active && currentScenario.tamperSignature) {
@@ -269,27 +281,97 @@ const root = document.querySelector("#app");
     let image;
     try {
       image = await createImageBitmap(file);
-      if (image.width * image.height > 36_000_000) throw new Error("Ảnh vượt quá 36 megapixel.");
-      const scale = Math.min(1, 1400 / Math.max(image.width, image.height));
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.max(1, Math.round(image.width * scale));
-      canvas.height = Math.max(1, Math.round(image.height * scale));
-      const context = canvas.getContext("2d", { willReadFrequently: true });
-      context.drawImage(image, 0, 0, canvas.width, canvas.height);
-      const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
-      const code = window.jsQR(pixels.data, pixels.width, pixels.height, { inversionAttempts: "attemptBoth" });
-      if (!code) state.uploaded = { kind: "undecodable", name: "Chưa tìm thấy QR trong ảnh" };
-      else if (/^(?:00|2\|99\||https:\/\/(?:(?:test-)?payment|nhantien|me)\.momo\.vn\/|QDEMO1\||QTF1\|)/i.test(code.data)
-          && new TextEncoder().encode(code.data).length <= 2953) {
-        state.uploaded = { kind: "payload", payload: code.data,
-          name: code.data.startsWith("QTF1|") ? "Đã đọc Payment Intent QR từ ảnh"
-            : code.data.startsWith("QDEMO1|") ? "Đã đọc QR mô phỏng từ ảnh" : "Đã đọc QR thanh toán từ ảnh" };
-      } else state.uploaded = { kind: "unsupported", name: "Định dạng QR chưa hỗ trợ" };
     } catch {
       state.uploaded = { kind: "undecodable", name: "Chưa đọc được ảnh QR" };
+      return;
+    }
+    try {
+      if (image.width * image.height > 36_000_000) throw new Error("Ảnh vượt quá 36 megapixel.");
+      const decodeAt = (maxDim) => {
+        const scale = Math.min(1, maxDim / Math.max(image.width, image.height));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(image.width * scale));
+        canvas.height = Math.max(1, Math.round(image.height * scale));
+        const context = canvas.getContext("2d", { willReadFrequently: true });
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+        return window.jsQR(pixels.data, pixels.width, pixels.height, { inversionAttempts: "attemptBoth" });
+      };
+      const code = decodeAt(1400) || (Math.max(image.width, image.height) > 1400 ? decodeAt(2400) : null);
+      const text = code?.data?.trim() || "";
+      if (!text) state.uploaded = { kind: "undecodable", name: "Chưa tìm thấy QR trong ảnh" };
+      else if (/^(?:00|2\|99\||https:\/\/(?:(?:test-)?payment|nhantien|me)\.momo\.vn\/|QDEMO1\||QTF1\|)/i.test(text)
+          && new TextEncoder().encode(text).length <= 2953) {
+        state.uploaded = { kind: "payload", payload: text,
+          name: text.startsWith("QTF1|") ? "Đã đọc Payment Intent QR từ ảnh"
+            : text.startsWith("QDEMO1|") ? "Đã đọc QR mô phỏng từ ảnh" : "Đã đọc QR thanh toán từ ảnh" };
+      } else state.uploaded = { kind: "unsupported", name: "Định dạng QR chưa hỗ trợ" };
     } finally {
       image?.close();
     }
+  }
+
+  async function adviseCheckoutFix() {
+    const result = state.result;
+    if (!result || !["mismatch", "needs_review"].includes(result.status)) {
+      state.fixAdvice = null;
+      return;
+    }
+    const response = await api("agent/advise-fix", {
+      scenarioId: state.scenarioId,
+      status: result.status,
+      message: result.message || result.prompt || "",
+      order: result.invoice?.code || state.order || "",
+      merchantId: result.merchant?.id || state.suggestion?.merchant?.id || null,
+      fields: result.fields || [],
+      paymentQr: result.paymentQr || null,
+      policy: result.policy || null,
+      hasCase: Boolean(result.case),
+      engine: state.engine,
+    });
+    state.fixAdvice = response.advice;
+  }
+
+  async function applyCheckoutFix(actionId, orderCode = "") {
+    if (actionId === "open_trustops") {
+      state.page = "trustops";
+      if (state.result?.case?.id) state.selectedCaseId = state.result.case.id;
+      state.data = await api("bootstrap");
+      const selected = selectedTrustOpsCase();
+      if (isHoldCase(selected) && !selected.remediation) await adviseCase(selected.id);
+      return;
+    }
+    if (actionId === "lookup_slip" && orderCode) {
+      state.order = orderCode;
+      state.orderInput = orderCode;
+      state.manual = "";
+      await suggest();
+      await check();
+      return;
+    }
+    if (actionId === "switch_invoice_qr" && orderCode) {
+      state.order = orderCode;
+      state.orderInput = orderCode;
+      state.mode = "sample";
+      state.invoiceQrSample = "invoice";
+      state.uploaded = null;
+      state.pastedQr = "";
+      state.activeIntent = null;
+      await suggest();
+      const merchantId = state.suggestion?.merchant?.id || state.data.invoices.find((item) => item.code === orderCode)?.shop;
+      state.sample = { ...await sampleRequest("invoice", merchantId, orderCode), kind: "invoice" };
+      await check();
+      return;
+    }
+    if (actionId === "enter_amount") {
+      editPayment();
+      return;
+    }
+    if (actionId === "verify_external") {
+      state.fixPausedMessage = "Đã ghi nhận tạm dừng — hãy đối chiếu trực tiếp tên chủ tài khoản nhận tiền với thu ngân trên ứng dụng ngân hàng hoặc MoMo.";
+      return;
+    }
+    await suggest();
   }
 
   async function check() {
@@ -299,11 +381,40 @@ const root = document.querySelector("#app");
       : state.mode === "text" ? (pasted ? { kind: "payload", payload: pasted } : null)
       : state.sample ? { kind: "payload", payload: state.sample.payload } : null;
     if (!qr) throw new Error("Chọn mã mẫu, tải ảnh hoặc dán chuỗi QR để kiểm tra.");
-    const amount = state.amount.trim() === "" ? null : Number(state.amount);
-    state.result = await api("agent/check", { ...input(), amount, qr });
-    if (state.result.case) state.selectedCaseId = state.result.case.id;
-    state.trace = state.result.trace;
+    const rawAmount = state.amount.trim();
+    let amount = null;
+    if (rawAmount !== "") {
+      const parsedAmount = Number(rawAmount);
+      if (!Number.isInteger(parsedAmount) || parsedAmount < 1 || parsedAmount > 10_000_000) {
+        throw new Error("Số tiền cần là số nguyên dương tối đa 10.000.000 ₫.");
+      }
+      amount = parsedAmount;
+    }
+    state.fixAdvice = null;
+    state.fixPausedMessage = "";
+    const checked = await api("agent/check", { ...input(), amount, qr });
+    state.trace = checked.trace;
+    if (checked.status === "needs_context") {
+      state.suggestion = checked;
+      state.result = null;
+      state.stage = 1;
+      state.data = await api("bootstrap");
+      state.error = checked.prompt || "Chưa xác định được quầy hoặc hóa đơn. Kiểm tra lại mã trên phiếu.";
+      return;
+    }
+    state.result = checked;
+    if (checked.case) {
+      state.selectedCaseId = checked.case.id;
+      state.data = await api("bootstrap");
+    }
     state.stage = 2;
+    if (["mismatch", "needs_review"].includes(state.result.status)) {
+      try {
+        await adviseCheckoutFix();
+      } catch {
+        state.fixAdvice = null;
+      }
+    }
   }
 
   async function capture(draft) {
@@ -695,6 +806,7 @@ const root = document.querySelector("#app");
             <input id="order-code" name="code" maxlength="24" value="${escape(state.orderInput)}" spellcheck="false" autocomplete="off" placeholder="Nhập mã đơn">
             <button type="submit" class="btn" ${state.running ? "disabled" : ""}>Tra mã</button>
           </div>
+          <p class="field-hint" id="order-sync-hint"${state.orderInput.trim().toUpperCase() === state.order ? " hidden" : ""}>Bấm <strong>Tra mã</strong> để cập nhật phiếu trước khi kiểm tra QR.</p>
         </form>
       </div>
       ${ready ? shopCard(suggestion.merchant, { tag: ({ ranked: "Agent đề xuất", manual: "Khách chọn", invoice: "Theo hóa đơn" })[suggestion.source] })
@@ -770,6 +882,47 @@ const root = document.querySelector("#app");
     </div>`;
   }
 
+  function checkoutFixPanel() {
+    const result = state.result;
+    if (!result || !["mismatch", "needs_review"].includes(result.status)) return "";
+    const advice = state.fixAdvice;
+    const sourceLabel = advice
+      ? (advice.source === "gemini" ? `${icon("spark")} Gemini đề xuất` : "Đề xuất cục bộ")
+      : "Chưa phân tích";
+    return `<section class="remediation-card" aria-labelledby="checkout-fix-title">
+      <div class="remediation-head">
+        <div class="remediation-title">${icon("spark")} <h3 id="checkout-fix-title">Trợ lý gợi ý xử lý</h3></div>
+        <div class="remediation-tags">
+          <span class="tag ${advice?.source === "gemini" ? "good" : "neutral"}">${sourceLabel}</span>
+          <span class="tag neutral">advisory-only</span>
+          <button class="btn compact" type="button" data-action="advise-checkout-fix" ${state.running ? "disabled" : ""}>${advice ? "Phân tích lại" : "Đề xuất cách xử lý"}</button>
+        </div>
+      </div>
+      ${advice ? `
+        ${advice.geminiFallback ? '<p class="remediation-note">Chưa gọi được Gemini; đang dùng gợi ý cục bộ để bạn tham khảo.</p>' : ""}
+        <div class="remediation-blocks">
+          <div class="remediation-item"><span>Chẩn đoán</span><p>${escape(advice.diagnosis)}</p></div>
+          <div class="remediation-item"><span>Đề xuất cách xử lý</span><p>${escape(advice.proposedFix)}</p></div>
+        </div>
+        <div class="remediation-question" role="status">
+          <strong>Agent hỏi lại bạn</strong>
+          <p>${escape(advice.followUpQuestion)}</p>
+        </div>
+        ${state.fixPausedMessage ? `<div class="remediation-confirmed"><div><span class="tag good">Đã ghi nhận</span><strong>${escape(state.fixPausedMessage)}</strong></div></div>` : ""}
+        <div class="remediation-options">
+          ${advice.options.map((opt) => {
+            const recommended = advice.recommendedAction === opt.id;
+            return `<button type="button" class="remediation-opt${recommended ? " is-recommended" : ""}" data-action="apply-checkout-fix" data-fix-action="${escape(opt.id)}" data-order="${escape(opt.order || "")}" ${state.running ? "disabled" : ""}>
+              <span class="remediation-opt-top"><strong>${escape(opt.label)}</strong>${recommended ? '<em class="pick-badge">Đề xuất</em>' : ""}</span>
+              <small>${escape(opt.description)}</small>
+            </button>`;
+          }).join("")}
+        </div>
+      ` : '<p class="muted">Bấm <strong>Đề xuất cách xử lý</strong> để trợ lý tóm tắt nguyên nhân và gợi ý bước khắc phục an toàn.</p>'}
+      <p class="remediation-foot">Trợ lý chỉ tư vấn và chờ bạn chọn bước tiếp theo; không thể bỏ qua sai lệch hay tự xác nhận thanh toán.</p>
+    </section>`;
+  }
+
   function resultPanel() {
     const result = state.result;
     const passed = result.status === "match";
@@ -782,11 +935,12 @@ const root = document.querySelector("#app");
       ${policyDecision(result)}
       ${paymentQrDetails(result.paymentQr)}
       ${comparison(result.fields)}
+      ${checkoutFixPanel()}
       ${state.scenarioId === "missing-slip" && !state.order && result.status === "needs_review" && exampleInvoice() ? cashierSlip(exampleInvoice()) : ""}
       ${passed ? preview(result.preview) : ""}
       <div class="actions">
         ${passed ? `<button class="btn primary" type="button" data-action="confirm" ${state.running ? "disabled" : ""}>${icon("check")} Xác nhận giao dịch mô phỏng</button>` : ""}
-        ${result.case ? `<button class="btn" type="button" data-action="nav" data-value="trustops">Mở case TrustOps</button>` : ""}
+        ${result.case ? `<button class="btn" type="button" data-action="nav" data-value="trustops" data-case="${escape(result.case.id)}">Mở case TrustOps</button>` : ""}
         <button class="btn" type="button" data-action="edit">${passed ? "Chỉnh thông tin" : "Kiểm tra lại"}</button>
       </div>
     </div>`;
@@ -862,7 +1016,7 @@ const root = document.querySelector("#app");
       <div class="actions">
         ${usable ? `<button class="btn primary compact" type="button" data-action="open-intent" data-value="${escape(intent.id)}">Mở luồng khách</button>` : ""}
         <a class="btn compact" href="${escape(picture)}" download="payment-intent-${escape(intent.order)}.gif">${icon("download")} Tải QR</a>
-        <button class="btn compact" type="button" data-action="nav" data-value="trustops">Mở case</button>
+        <button class="btn compact" type="button" data-action="nav" data-value="trustops" data-case="${escape(caseRecord?.id ?? intent.caseId ?? "")}">Mở case</button>
       </div>
       <p class="intent-disclosure">QR và settlement event là dữ liệu mô phỏng trong demo registry, không phải tích hợp thanh toán MoMo thật.</p>
     </section>`;
@@ -880,14 +1034,21 @@ const root = document.querySelector("#app");
           <div class="table-wrap">
             <table>
               <thead><tr><th>Mã đơn</th><th>Quầy</th><th>Số tiền</th><th>Trạng thái</th><th><span class="visually-hidden">Tác vụ</span></th></tr></thead>
-              <tbody>${state.data.invoices.slice().reverse().map((item) => `<tr>
+              <tbody>${state.data.invoices.slice().reverse().map((item) => {
+                const liveIntents = state.data.paymentIntents.filter((intent) => intent.order === item.code && ["active", "held"].includes(intent.status) && intent.expiresAt > Date.now());
+                const activeIntent = liveIntents.slice().reverse().find((intent) => intent.status === "active");
+                const heldIntent = !activeIntent ? liveIntents[liveIntents.length - 1] : null;
+                return `<tr>
                 <td><strong>${escape(item.code)}</strong></td><td>${escape(item.merchant)}</td><td>${money(item.amount)}</td>
                 <td><span class="tag ${item.status === "paid" ? "good" : "neutral"}">${item.status === "paid" ? "Đã ghi" : "Chờ duyệt"}</span></td>
                 <td>${item.status === "open" ? `<div class="table-actions"><button class="btn compact" type="button" data-action="use-invoice" data-value="${escape(item.code)}">Dùng</button>
-                  ${state.data.paymentIntents.some((intent) => intent.order === item.code && intent.status === "active" && intent.expiresAt > Date.now())
-                    ? '<span class="tag neutral">Intent đang hiệu lực</span>'
-                    : `<button class="btn primary compact" type="button" data-action="issue-intent" data-value="${escape(item.code)}">Phát hành Intent</button>`}</div>` : ""}</td>
-              </tr>`).join("")}</tbody>
+                  ${activeIntent
+                    ? `<span class="tag neutral">Intent đang hiệu lực</span><button class="btn compact" type="button" data-action="nav" data-value="trustops" data-case="${escape(activeIntent.caseId || "")}">Mở case</button>`
+                    : heldIntent
+                      ? `<span class="tag warn">Đang Safety Hold</span><button class="btn compact" type="button" data-action="nav" data-value="trustops" data-case="${escape(heldIntent.caseId || "")}">Mở TrustOps</button>`
+                      : `<button class="btn primary compact" type="button" data-action="issue-intent" data-value="${escape(item.code)}">Phát hành Intent</button>`}</div>` : ""}</td>
+              </tr>`;
+              }).join("")}</tbody>
             </table>
           </div>
         </section>
@@ -986,7 +1147,7 @@ const root = document.querySelector("#app");
           ${resolution.note ? `<p class="remediation-reply">Phản hồi của bạn: “${escape(resolution.note)}”</p>` : ""}
           <div class="actions">
             ${resolution.newCaseId ? `<button class="btn compact" type="button" data-action="select-case" data-value="${escape(resolution.newCaseId)}">Mở hồ sơ mới ${escape(resolution.newCaseId)}</button>` : ""}
-            ${resolution.action === "recheck_slip" ? `<button class="btn compact primary" type="button" data-action="use-invoice" data-value="${escape(record.order)}">Mở màn Thanh toán (${escape(record.order)})</button>` : ""}
+            ${resolution.action === "recheck_slip" ? `<button class="btn compact primary" type="button" data-action="use-invoice" data-value="${escape(record.attemptedOrder || record.order)}">Mở màn Thanh toán (${escape(record.attemptedOrder || record.order)})</button>` : ""}
           </div>
           ${replacementIntent ? paymentIntentCard(replacementIntent) : ""}
         </div>` : ""}
@@ -1148,6 +1309,8 @@ const root = document.querySelector("#app");
       state.orderInput = event.target.value;
       const checkButton = root.querySelector('[data-action="check"]');
       if (checkButton) checkButton.disabled = !qrReady();
+      const hint = root.querySelector("#order-sync-hint");
+      if (hint) hint.hidden = state.orderInput.trim().toUpperCase() === state.order;
     }
     if (event.target.id === "qr-text") {
       state.pastedQr = event.target.value;
@@ -1197,13 +1360,15 @@ const root = document.querySelector("#app");
       state.lastInvoice = await api("cashier/invoices", { merchant: values.get("merchant"), amount: Number(values.get("amount")) });
       state.data = await api("bootstrap");
     });
-    if (form.id === "privacy-form") void busy(async () => {
+    if (form.id === "privacy-form") {
+      document.querySelector("#privacy")?.close();
       state.locationAllowed = values.has("location");
       state.historyAllowed = values.has("history");
       remember("location", state.locationAllowed);
       remember("history", state.historyAllowed);
-      await suggest();
-    });
+      if (state.page === "checkout" && state.stage === 1) void busy(suggest);
+      else render();
+    }
   });
 
   root.addEventListener("click", (event) => {
@@ -1214,6 +1379,7 @@ const root = document.querySelector("#app");
       case "nav":
         if (!pages[value]) break;
         state.page = value;
+        if (control.dataset.case) state.selectedCaseId = control.dataset.case;
         if (value === "trustops") {
           void busy(async () => {
             state.data = await api("bootstrap");
@@ -1244,8 +1410,11 @@ const root = document.querySelector("#app");
         if (value === "gemini" && !state.data?.geminiConfigured) break;
         state.engine = value;
         remember("engine", value);
-        if (state.page === "checkout") void busy(suggest);
-        else if (state.page === "trustops") {
+        if (state.page === "checkout") {
+          if (state.stage === 1) void busy(suggest);
+          else if (state.stage === 2 && ["mismatch", "needs_review"].includes(state.result?.status)) void busy(adviseCheckoutFix);
+          else render();
+        } else if (state.page === "trustops") {
           const selected = selectedTrustOpsCase();
           if (isHoldCase(selected)) void busy(() => adviseCase(selected.id, true));
           else render();
@@ -1343,6 +1512,16 @@ const root = document.querySelector("#app");
           void busy(() => adviseCase(value));
         } else render();
         break;
+      case "advise-checkout-fix":
+        void busy(adviseCheckoutFix);
+        break;
+      case "apply-checkout-fix": {
+        const fixAction = control.dataset.fixAction;
+        const fixOrder = control.dataset.order || "";
+        const focusTarget = fixAction === "enter_amount" ? "payment-amount" : fixAction === "edit_payment" ? "order-code" : "";
+        if (fixAction) void busy(() => applyCheckoutFix(fixAction, fixOrder), focusTarget);
+        break;
+      }
       case "advise-case":
         void busy(() => adviseCase(value, true));
         break;

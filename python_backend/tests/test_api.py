@@ -498,12 +498,78 @@ class PythonApiTest(TestCase):
             "order": "A-3501",
             "qr": {"kind": "payload", "payload": issued_other["payload"]},
         })
+        self.assertEqual(held_mismatch["case"]["attemptedOrder"], "A-3501")
         mismatch_advice = self.call("ops/cases/advise", {"caseId": held_mismatch["case"]["id"], "engine": "local"})
         self.assertEqual(mismatch_advice["remediation"]["recommendedAction"], "recheck_slip")
+        self.assertIn("A-3501", mismatch_advice["remediation"]["diagnosis"])
         slip_confirmed = self.call("ops/cases/remediate", {
             "caseId": held_mismatch["case"]["id"],
             "action": "recheck_slip",
             "note": "Hướng dẫn khách kiểm tra lại phiếu A-3501.",
         })
         self.assertEqual(slip_confirmed["case"]["status"], "reviewed")
-        self.assertEqual(slip_confirmed["openCheckoutOrder"], "A-4901")
+        self.assertEqual(slip_confirmed["openCheckoutOrder"], "A-3501")
+
+    def test_checkout_ai_fix_advisor_and_settled_replay_protection(self):
+        self.call("bootstrap")
+        momo_check = self.call("agent/check", {
+            "order": "A-4901",
+            "qr": {"kind": "payload", "payload": "2|99|0900001234|Người nhận mẫu||0|0|35000||transfer_myqr"},
+        })
+        self.assertEqual(momo_check["status"], "mismatch")
+        self.assertEqual(momo_check["fields"][0]["observed"], "35.000 ₫")
+
+        local_fix = self.call("agent/advise-fix", {
+            "scenarioId": "momo-mismatch",
+            "status": momo_check["status"],
+            "message": momo_check["message"],
+            "order": "A-4901",
+            "fields": momo_check["fields"],
+            "paymentQr": momo_check["paymentQr"],
+            "engine": "local",
+        })
+        self.assertEqual(local_fix["advice"]["source"], "local_advisor")
+        self.assertEqual(local_fix["advice"]["recommendedAction"], "switch_invoice_qr")
+
+        with patch.object(self.server, "gemini_key", "test-key"), \
+             patch("python_backend.gemini.HTTPSConnection") as connection:
+            conn = connection.return_value
+            response = MagicMock(status=200)
+            response.read.return_value = json.dumps({
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [{
+                            "text": json.dumps({
+                                "diagnosis": "Số tiền trên QR MoMo (35.000 ₫) khác hóa đơn A-4901 (49.000 ₫).",
+                                "proposedFix": "Bỏ mã QR bị lệch và đổi sang QR hóa đơn A-4901 từ thu ngân.",
+                                "followUpQuestion": "Bạn có muốn đổi sang QR hóa đơn A-4901 để đối chiếu lại không?",
+                                "recommendedAction": "switch_invoice_qr",
+                            })
+                        }]
+                    },
+                }]
+            }).encode()
+            conn.getresponse.return_value.__enter__.return_value = response
+            gemini_fix = self.call("agent/advise-fix", {
+                "scenarioId": "momo-mismatch",
+                "status": momo_check["status"],
+                "message": momo_check["message"],
+                "order": "A-4901",
+                "fields": momo_check["fields"],
+                "paymentQr": momo_check["paymentQr"],
+                "engine": "gemini",
+            })
+            self.assertEqual(gemini_fix["advice"]["source"], "gemini")
+            self.assertEqual(gemini_fix["advice"]["authority"], "advisory-only")
+
+        issued = self.call("cashier/intents", {"order": "C-2901"})
+        allowed = self.call("agent/check", {"order": "C-2901", "qr": {"kind": "payload", "payload": issued["payload"]}})
+        self.call("agent/confirm", {"confirmed": True, "draft": allowed["preview"]["id"]})
+        replay_on_other = self.call("agent/check", {
+            "order": "A-4901",
+            "qr": {"kind": "payload", "payload": issued["payload"]},
+        })
+        self.assertEqual(replay_on_other["policy"]["decision"], "HOLD")
+        self.assertEqual(replay_on_other["case"]["status"], "settled")
+        self.assertEqual(replay_on_other["case"]["events"][0]["type"], "SETTLED_INTENT_REPLAY_BLOCKED")

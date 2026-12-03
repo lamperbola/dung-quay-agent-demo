@@ -474,16 +474,90 @@ test("Advises safe TrustOps remediation via Gemini or local advisor and requires
   // Re-issuing a second time on the same case is rejected
   await call("ops/cases/remediate", { caseId: held.case.id, action: "reissue_intent" }, 409);
 
-  // Also verify recheck_slip flow on an INTENT_MISMATCH case
+  // Also verify recheck_slip flow on an INTENT_MISMATCH case preserves attemptedOrder (A-3501)
   const issuedOther = await call("cashier/intents", { order: "A-4901" });
   const heldMismatch = await call("agent/check", { order: "A-3501", qr: payload(issuedOther) });
+  assert.equal(heldMismatch.case.attemptedOrder, "A-3501");
   const mismatchAdvice = await call("ops/cases/advise", { caseId: heldMismatch.case.id, engine: "local" });
   assert.equal(mismatchAdvice.remediation.recommendedAction, "recheck_slip");
+  assert.ok(mismatchAdvice.remediation.diagnosis.includes("A-3501"));
   const slipConfirmed = await call("ops/cases/remediate", {
     caseId: heldMismatch.case.id,
     action: "recheck_slip",
     note: "Đề nghị khách xem lại phiếu A-3501.",
   });
   assert.equal(slipConfirmed.case.status, "reviewed");
-  assert.equal(slipConfirmed.openCheckoutOrder, "A-4901");
+  assert.equal(slipConfirmed.openCheckoutOrder, "A-3501");
+});
+
+test("Advises safe fixes for checkout demo scenarios and preserves settled case status on replay", async (t) => {
+  const remote = t.mock.method(globalThis, "fetch", async () => Response.json({
+    candidates: [{
+      finishReason: "STOP",
+      content: {
+        parts: [{
+          text: JSON.stringify({
+            diagnosis: "Số tiền trên mã MoMo (35.000 ₫) khác hóa đơn A-4901 (49.000 ₫).",
+            proposedFix: "Bỏ mã QR bị lệch giá và đổi sang QR hóa đơn A-4901 từ thu ngân.",
+            followUpQuestion: "Bạn muốn đổi sang QR hóa đơn A-4901 để đối chiếu lại không?",
+            recommendedAction: "switch_invoice_qr",
+          }),
+        }],
+      },
+    }],
+  }));
+  const call = client(memoryStore(), { GEMINI_API_KEY: "test-key", GEMINI_MODEL: "gemini-demo-test" });
+  await call("bootstrap");
+
+  const momoCheck = await call("agent/check", {
+    order: "A-4901",
+    qr: { kind: "payload", payload: "2|99|0900001234|Người nhận mẫu||0|0|35000||transfer_myqr" },
+  });
+  assert.equal(momoCheck.status, "mismatch");
+  assert.equal(momoCheck.fields[0].observed, "35.000 ₫");
+
+  const localFix = await call("agent/advise-fix", {
+    scenarioId: "momo-mismatch",
+    status: momoCheck.status,
+    message: momoCheck.message,
+    order: "A-4901",
+    fields: momoCheck.fields,
+    paymentQr: momoCheck.paymentQr,
+    engine: "local",
+  });
+  assert.equal(localFix.advice.source, "local_advisor");
+  assert.equal(localFix.advice.recommendedAction, "switch_invoice_qr");
+  assert.equal(remote.mock.callCount(), 0);
+
+  const geminiFix = await call("agent/advise-fix", {
+    scenarioId: "momo-mismatch",
+    status: momoCheck.status,
+    message: momoCheck.message,
+    order: "A-4901",
+    fields: momoCheck.fields,
+    paymentQr: momoCheck.paymentQr,
+    engine: "gemini",
+  });
+  assert.equal(geminiFix.advice.source, "gemini");
+  assert.equal(geminiFix.advice.authority, "advisory-only");
+  assert.equal(geminiFix.advice.recommendedAction, "switch_invoice_qr");
+  assert.equal(remote.mock.callCount(), 1);
+
+  const missingSlipFix = await call("agent/advise-fix", {
+    scenarioId: "missing-slip",
+    status: "needs_review",
+    message: "Nhập mã in trên phiếu để agent lấy hóa đơn từ thu ngân.",
+    fields: [{ label: "Mã đơn", expected: "Chờ mã trên phiếu", observed: "A-4901", status: "pending" }],
+    engine: "local",
+  });
+  assert.equal(missingSlipFix.advice.recommendedAction, "lookup_slip");
+
+  // Re-scanning an already-settled Payment Intent against another open order must NOT overwrite status='settled'
+  const issued = await call("cashier/intents", { order: "C-2901" });
+  const allowed = await call("agent/check", { order: "C-2901", qr: payload(issued) });
+  await call("agent/confirm", { confirmed: true, draft: allowed.preview.id });
+  const replayOnOther = await call("agent/check", { order: "A-4901", qr: payload(issued) });
+  assert.equal(replayOnOther.policy.decision, "HOLD");
+  assert.equal(replayOnOther.case.status, "settled");
+  assert.equal(replayOnOther.case.events[0].type, "SETTLED_INTENT_REPLAY_BLOCKED");
 });
