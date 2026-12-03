@@ -44,10 +44,25 @@ const root = document.querySelector("#app");
     }
   }
 
+  function savedEngine() {
+    try {
+      const value = sessionStorage.getItem("dq-engine");
+      return value === "local" || value === "gemini" ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveEngine(data) {
+    if (!data?.geminiConfigured) return "local";
+    return savedEngine() ?? "gemini";
+  }
+
   const state = {
     page: "checkout", data: null, scenarioId: featuredScenario, mode: "sample", stage: 1,
     location: null, manual: "", order: "", orderInput: "", amount: "",
     locationAllowed: preference("location", true), historyAllowed: preference("history", true),
+    engine: "local",
     suggestion: null, sample: null, invoiceQrSample: "invoice", uploaded: null, pastedQr: "", result: null, receipt: null,
     lastDraft: null, receiptCount: 0, replayed: false, lastInvoice: null, lastIntent: null, activeIntent: null,
     selectedCaseId: "", trace: [], traceOpen: true, error: "", running: false,
@@ -93,6 +108,7 @@ const root = document.querySelector("#app");
       merchant: state.manual || null,
       order: state.order,
       history: state.historyAllowed && !state.data.historyCleared,
+      engine: state.engine,
     };
   }
 
@@ -949,6 +965,14 @@ const root = document.querySelector("#app");
     </dialog>`;
   }
 
+  function engineSwitch() {
+    const geminiReady = Boolean(state.data?.geminiConfigured);
+    return `<div class="engine-switch" role="group" aria-label="Bộ xếp hạng quầy">
+      <button type="button" class="engine-opt${state.engine === "local" ? " is-active" : ""}" data-action="set-engine" data-value="local" aria-pressed="${state.engine === "local"}" ${state.running ? "disabled" : ""}>Local Ranker</button>
+      <button type="button" class="engine-opt${state.engine === "gemini" ? " is-active" : ""}" data-action="set-engine" data-value="gemini" aria-pressed="${state.engine === "gemini"}" ${state.running || !geminiReady ? "disabled" : ""} title="${geminiReady ? "Dùng Gemini API để gợi ý quầy theo vị trí" : "Chưa cấu hình GEMINI_API_KEY trên máy chủ"}">${icon("spark")} Gemini Agent</button>
+    </div>`;
+  }
+
   function render() {
     if (!state.data) return;
     const current = pages[state.page];
@@ -963,6 +987,7 @@ const root = document.querySelector("#app");
         <header class="topbar">
           <span class="current-page">${icon(current.icon)} ${current.name}</span>
           <div class="top-actions">
+            ${engineSwitch()}
             <button class="btn compact" type="button" data-action="privacy">${icon("shield")} Quyền riêng tư</button>
             <button class="btn compact" type="button" data-action="new-session">${icon("reset")} Phiên demo mới</button>
           </div>
@@ -1086,9 +1111,18 @@ const root = document.querySelector("#app");
           await suggest();
         });
         break;
+      case "set-engine":
+        if (!["local", "gemini"].includes(value) || value === state.engine) break;
+        if (value === "gemini" && !state.data?.geminiConfigured) break;
+        state.engine = value;
+        remember("engine", value);
+        if (state.page === "checkout") void busy(suggest);
+        else render();
+        break;
       case "new-session":
         void busy(async () => {
           state.data = await api("session/new", {});
+          state.engine = resolveEngine(state.data);
           state.page = "checkout";
           state.lastInvoice = null;
           state.lastIntent = null;
@@ -1184,6 +1218,7 @@ const root = document.querySelector("#app");
 
   api("bootstrap").then(async (data) => {
     state.data = data;
+    state.engine = resolveEngine(data);
     await busy(() => chooseScenario(featuredScenario));
   }).catch((error) => {
     root.innerHTML = `<main class="loading"><h1>Đúng Quầy</h1><p class="error" role="alert">${escape(error.message)}</p><a href="/" class="btn">Tải lại</a></main>`;

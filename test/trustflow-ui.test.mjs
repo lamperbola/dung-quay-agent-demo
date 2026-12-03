@@ -20,4 +20,6 @@ test("exposes merchant-issued intents and an auditable TrustOps surface", () => 
   assert.match(app, /class="tool-badge"/);
   assert.match(app, /data-action="load-scenario-intent"/);
   assert.match(app, /tamperSignature/);
+  assert.match(app, /function engineSwitch\(/);
+  assert.match(app, /data-action="set-engine"/);
 });

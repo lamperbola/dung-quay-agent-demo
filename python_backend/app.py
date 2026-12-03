@@ -110,7 +110,7 @@ class DemoHandler(BaseHTTPRequestHandler):
         session_id, cookie = self.session()
         if self.command == "GET":
             if route == "/api/bootstrap":
-                return bootstrap(self.server.store.read(session_id)), cookie
+                return bootstrap(self.server.store.read(session_id), bool(self.server.gemini_key)), cookie
             if route == "/api/qr":
                 query = parse_qs(query_string)
                 state = self.server.store.read(session_id)
@@ -124,7 +124,7 @@ class DemoHandler(BaseHTTPRequestHandler):
         if origin and origin != f"http://{host}":
             raise RequestError("Yêu cầu cần đến từ trang demo.", 403)
         if route == "/api/session/new":
-            return bootstrap(fresh_session()), self.new_cookie()
+            return bootstrap(fresh_session(), bool(self.server.gemini_key)), self.new_cookie()
         action = POST_ROUTES.get(route)
         if action is None:
             raise RequestError("Không tìm thấy API này.", 404)

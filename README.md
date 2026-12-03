@@ -4,7 +4,7 @@ Bản demo web theo proposal **Agent xác minh thanh toán đúng quầy**. Có 
 
 ## Bật Gemini cho agent
 
-Đặt `GEMINI_API_KEY` trong môi trường của backend trước khi khởi động Python hoặc Node.js. Worker đọc cùng tên biến từ secret của môi trường triển khai. Mặc định agent dùng `gemini-3.1-flash-lite` qua Gemini REST API. Có thể đổi model bằng `GEMINI_MODEL`. [Hướng dẫn nhập khóa trên Windows](HUONG-DAN-CAI-DAT.md) · [Tạo khóa trong Google AI Studio](https://aistudio.google.com/apikey).
+Đặt `GEMINI_API_KEY` trong môi trường của backend trước khi khởi động Python hoặc Node.js. Worker đọc cùng tên biến từ secret của môi trường triển khai. Mặc định agent dùng `gemini-3.5-flash-lite` qua Gemini REST API. Có thể đổi model bằng `GEMINI_MODEL`. [Hướng dẫn nhập khóa trên Windows](HUONG-DAN-CAI-DAT.md) · [Tạo khóa trong Google AI Studio](https://aistudio.google.com/apikey).
 
 Khi tìm quầy theo vị trí, backend gửi độ sai số và khoảng cách tới các quầy mang nhãn tạm như `counter_1`. Gemini chọn một quầy hoặc yêu cầu thêm căn cứ. Backend chỉ đề xuất quầy khi kết quả đồng ý với xếp hạng cục bộ và vị trí đủ rõ. Khi API lỗi, khách có thể chọn quầy hoặc tra mã trên phiếu. Khi chạy demo thiếu khóa, hệ thống dùng xếp hạng cục bộ.
 

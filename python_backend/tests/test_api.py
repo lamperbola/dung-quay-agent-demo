@@ -170,6 +170,12 @@ class PythonApiTest(TestCase):
                     "content": {"parts": [{"text": json.dumps({"choice": choice})}]}}]}).encode()
 
             reply("counter_1")
+            self.assertTrue(self.call("bootstrap")["geminiConfigured"])
+            local_only = self.call("agent/suggest", {**near, "engine": "local"})
+            self.assertEqual(local_only["merchant"]["id"], "com-goc-san")
+            self.assertIn("local_ranker", [event["tool"] for event in local_only["trace"]])
+            self.assertEqual(conn.request.call_count, 0)
+            self.call("agent/suggest", {**near, "engine": "invalid-mode"}, status=400)
             suggestion = self.call("agent/suggest", near)
             self.assertEqual(suggestion["merchant"]["id"], "com-goc-san")
             self.assertIn("gemini", [event["tool"] for event in suggestion["trace"]])
@@ -189,6 +195,16 @@ class PythonApiTest(TestCase):
                 self.assertNotIn("preview", result)
             response.status = 429
             self.assertEqual(self.call("agent/suggest", near)["status"], "needs_context")
+            statuses = iter([503, 200])
+            reply("counter_1")
+            def flip_status():
+                response.status = next(statuses)
+                return response
+            conn.getresponse.return_value.__enter__.side_effect = flip_status
+            recovered = self.call("agent/suggest", near)
+            self.assertEqual(recovered["merchant"]["id"], "com-goc-san")
+            conn.getresponse.return_value.__enter__.side_effect = None
+            response.status = 200
             calls = conn.request.call_count
             self.assertEqual(self.call("agent/suggest", {})["status"], "needs_context")
             self.call("agent/suggest", {**near, "merchant": "com-goc-san"})

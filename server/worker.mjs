@@ -242,11 +242,21 @@ function nearby(location, withHistory) {
 }
 
 async function geminiLocationChoice(input, env) {
+  const engine = input.engine;
+  if (engine !== undefined && engine !== null && engine !== "" && engine !== "local" && engine !== "gemini") {
+    throw new RequestError("Chế độ xếp hạng không hợp lệ.");
+  }
+  if (engine === "local") return null;
   const location = locations.find((item) => item.id === input.location);
   const key = env.GEMINI_API_KEY?.trim();
   if (!key || !location || input.merchant || normalizeOrder(input.order)) return null;
-  const model = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
-  if (!/^[A-Za-z0-9._-]+$/.test(model)) return "unavailable";
+  const primary = env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+  if (!/^[A-Za-z0-9._-]+$/.test(primary)) return "unavailable";
+  const rawFallbacks = (env.GEMINI_FALLBACK_MODELS || "").trim();
+  const fallbackList = rawFallbacks
+    ? rawFallbacks.split(",").map((item) => item.trim()).filter(Boolean)
+    : ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite"];
+  const models = [primary, ...fallbackList.filter((m) => m !== primary && /^[A-Za-z0-9._-]+$/.test(m))];
   const aliases = new Map([["ask", "ask"]]);
   const counters = nearby(location, false).map(({ shop, distance }, index) => {
     const id = "counter_" + (index + 1);
@@ -258,25 +268,41 @@ async function geminiLocationChoice(input, env) {
   const payload = {
     systemInstruction: { parts: [{ text: instruction }] },
     contents: [{ role: "user", parts: [{ text: JSON.stringify({ accuracyM: location.accuracy, counters }) }] }],
-    generationConfig: { maxOutputTokens: 512, responseMimeType: "application/json", responseSchema: {
+    generationConfig: { maxOutputTokens: 1024, responseMimeType: "application/json", responseSchema: {
       type: "OBJECT", required: ["choice"],
       properties: { choice: { type: "STRING", enum: [...aliases.keys()] } },
     } },
   };
-  try {
-    const response = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent", {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(6000),
-      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-      body: JSON.stringify(payload),
-    });
-    if (!response.ok) return "unavailable";
-    const candidate = (await response.json()).candidates?.[0];
-    if (candidate?.finishReason !== "STOP") return "unavailable";
-    const output = candidate.content.parts.filter((part) => !part.thought).map((part) => part.text).join("");
-    return aliases.get(JSON.parse(output).choice) ?? "unavailable";
-  } catch {
-    return "unavailable";
+  for (const model of models) {
+    try {
+      const response = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent", {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(12000),
+        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        let detail = "";
+        try {
+          const err = (await response.json())?.error;
+          if (err) detail = [err.status, err.message].filter(Boolean).join(": ");
+        } catch { /* ignore body parse errors */ }
+        console.warn(`Gemini HTTP ${response.status} (${model})${detail ? ": " + detail : ""}`);
+        if ([404, 500, 502, 503, 504].includes(response.status)) continue;
+        return "unavailable";
+      }
+      const candidate = (await response.json()).candidates?.[0];
+      if (candidate?.finishReason !== "STOP") {
+        console.warn(`Gemini incomplete response (${model}): ${candidate?.finishReason ?? "empty"}`);
+        return "unavailable";
+      }
+      const output = candidate.content.parts.filter((part) => !part.thought).map((part) => part.text).join("");
+      return aliases.get(JSON.parse(output).choice) ?? "unavailable";
+    } catch (error) {
+      console.warn(`Gemini request failed (${model}): ${error?.name ?? "Error"} ${error?.message ?? ""}`.trim());
+      continue;
+    }
   }
+  return "unavailable";
 }
 
 function resolveIntent(state, input, trace, locationChoice) {
@@ -1004,11 +1030,12 @@ function sessionFrom(request) {
     .find((part) => part.startsWith(COOKIE + "="))?.slice(COOKIE.length + 1);
 }
 
-function sessionOverview(state) {
+function sessionOverview(state, env = {}) {
   return {
     merchants: shops.map(publicShop),
     locations: locations.map(({ id, name, accuracy }) => ({ id, name, accuracy })),
     scenarios,
+    geminiConfigured: Boolean(env.GEMINI_API_KEY?.trim()),
     historyCleared: state.historyCleared,
     receipts: state.ledger,
     invoices: state.invoices.map(publicInvoice),
@@ -1035,7 +1062,7 @@ export async function handle(request, store, assets, env = {}) {
     }
     if (request.method === "GET") {
       const { state } = await store.read(session);
-      if (route === "/api/bootstrap") return json(sessionOverview(state), 200, cookie);
+      if (route === "/api/bootstrap") return json(sessionOverview(state, env), 200, cookie);
       if (route === "/api/qr") return json(sampleQr(state, url.searchParams), 200, cookie);
       throw new RequestError("Không tìm thấy API này.", 404);
     }
@@ -1043,7 +1070,7 @@ export async function handle(request, store, assets, env = {}) {
     const origin = request.headers.get("Origin");
     if (origin && origin !== url.origin && request.headers.get("sec-fetch-site") !== "same-origin") throw new RequestError("Yêu cầu cần đến từ trang demo.", 403);
     const input = await bodyJson(request);
-    if (route === "/api/session/new") return json(sessionOverview(freshSession()), 200, cookie);
+    if (route === "/api/session/new") return json(sessionOverview(freshSession(), env), 200, cookie);
     const locationChoice = route === "/api/agent/suggest" || (route === "/api/agent/check" && !externalScan(input.qr))
       ? await geminiLocationChoice(input, env) : null;
     const now = Date.now();

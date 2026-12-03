@@ -36,7 +36,7 @@ npm.cmd --version
    $env:GEMINI_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Gemini API key' -AsSecureString)).Password
    ```
 
-   Model mặc định là `gemini-3.1-flash-lite`. Để chọn model khác, đặt `$env:GEMINI_MODEL` trước khi chạy máy chủ. Có thể bỏ qua bước nhập khóa khi muốn thử xếp hạng cục bộ.
+   Model mặc định là `gemini-3.5-flash-lite`. Để chọn model khác, đặt `$env:GEMINI_MODEL` trước khi chạy máy chủ. Khi model chính gặp lỗi `503`/`404` hoặc quá thời gian chờ, agent tự động thử lần lượt `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.1-flash-lite`; có thể ghi đè danh sách này bằng `$env:GEMINI_FALLBACK_MODELS` (phân tách bằng dấu phẩy). Có thể bỏ qua bước nhập khóa khi muốn thử xếp hạng cục bộ.
 
 4. Khởi động máy chủ Python trong cùng cửa sổ.
 

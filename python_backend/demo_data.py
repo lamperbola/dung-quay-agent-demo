@@ -235,7 +235,7 @@ def public_invoice(invoice):
     return {**invoice, "merchant": SHOPS_BY_ID[invoice["shop"]].name}
 
 
-def bootstrap(state):
+def bootstrap(state, gemini_configured=False):
     return {
         "merchants": [shop.public() for shop in SHOPS],
         "locations": [
@@ -243,6 +243,7 @@ def bootstrap(state):
             for point in LOCATIONS
         ],
         "scenarios": SCENARIOS,
+        "geminiConfigured": bool(gemini_configured),
         "historyCleared": state["historyCleared"],
         "receipts": state["ledger"],
         "invoices": [public_invoice(invoice) for invoice in state["invoices"]],

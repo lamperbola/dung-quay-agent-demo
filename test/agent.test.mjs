@@ -153,7 +153,14 @@ test("Uses Gemini distance evidence and asks for input on ambiguity, disagreemen
     candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({ choice }) }] } }],
   }, { status }));
   const call = client(memoryStore(), { GEMINI_API_KEY: "test-key", GEMINI_MODEL: "gemini-demo-test" });
+  const boot = await call("bootstrap");
+  assert.equal(boot.geminiConfigured, true);
   const near = { ...nearCom, qr: registered, amount: 42000 };
+  const localOnly = await call("agent/suggest", { ...near, engine: "local" });
+  assert.equal(localOnly.merchant.id, "com-goc-san");
+  assert.ok(localOnly.trace.some((event) => event.tool === "local_ranker"));
+  assert.equal(remote.mock.callCount(), 0);
+  await call("agent/suggest", { ...near, engine: "invalid-mode" }, 400);
   const suggestion = await call("agent/suggest", near);
   assert.equal(suggestion.merchant.id, "com-goc-san");
   assert.ok(suggestion.trace.some((event) => event.tool === "gemini"));
@@ -172,6 +179,21 @@ test("Uses Gemini distance evidence and asks for input on ambiguity, disagreemen
   }
   status = 429;
   assert.equal((await call("agent/suggest", near)).status, "needs_context");
+  const nextCall = remote.mock.callCount();
+  let attempts = 0;
+  remote.mock.mockImplementationOnce(async () => {
+    attempts += 1;
+    return Response.json({ error: { status: "UNAVAILABLE", message: "high demand" } }, { status: 503 });
+  }, nextCall);
+  remote.mock.mockImplementationOnce(async () => {
+    attempts += 1;
+    return Response.json({
+      candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({ choice: "counter_1" }) }] } }],
+    }, { status: 200 });
+  }, nextCall + 1);
+  const recovered = await call("agent/suggest", near);
+  assert.equal(attempts, 2);
+  assert.equal(recovered.merchant.id, "com-goc-san");
   const count = remote.mock.callCount();
   await call("agent/suggest", {});
   await call("agent/suggest", { ...near, merchant: "com-goc-san" });
