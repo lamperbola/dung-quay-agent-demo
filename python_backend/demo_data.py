@@ -278,6 +278,7 @@ def public_case(record):
         "policy": record["policy"],
         "agentRun": record["agentRun"],
         "events": record["events"],
+        "remediation": record.get("remediation"),
         "createdAt": record["createdAt"],
         "updatedAt": record["updatedAt"],
     }

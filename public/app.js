@@ -65,7 +65,7 @@ const root = document.querySelector("#app");
     engine: "local",
     suggestion: null, sample: null, invoiceQrSample: "invoice", uploaded: null, pastedQr: "", result: null, receipt: null,
     lastDraft: null, receiptCount: 0, replayed: false, lastInvoice: null, lastIntent: null, activeIntent: null,
-    selectedCaseId: "", trace: [], traceOpen: true, error: "", running: false,
+    selectedCaseId: "", remediationNote: "", trace: [], traceOpen: true, error: "", running: false,
   };
 
   function scenario() {
@@ -920,13 +920,102 @@ const root = document.querySelector("#app");
     </li>`).join("")}</ol>`;
   }
 
+  function isHoldCase(record) {
+    return Boolean(record && (["held", "reviewed"].includes(record.status) || record.policy?.decision === "HOLD"));
+  }
+
+  function selectedTrustOpsCase() {
+    const cases = state.data?.cases ?? [];
+    return cases.find((record) => record.id === state.selectedCaseId) ?? cases[0] ?? null;
+  }
+
+  async function adviseCase(caseId, force = false) {
+    const record = (state.data?.cases ?? []).find((item) => item.id === caseId);
+    if (!isHoldCase(record)) return;
+    const expectedSource = state.engine === "gemini" ? "gemini" : "local_advisor";
+    if (!force && record.remediation && record.remediation.source === expectedSource) return;
+    await api("ops/cases/advise", { caseId, engine: state.engine });
+    state.data = await api("bootstrap");
+    state.selectedCaseId = caseId;
+  }
+
+  async function confirmRemediation(caseId, action) {
+    const response = await api("ops/cases/remediate", { caseId, action, note: state.remediationNote });
+    if (response.newIntent) state.lastIntent = response.newIntent;
+    state.remediationNote = "";
+    state.data = await api("bootstrap");
+    state.selectedCaseId = response.case.id;
+  }
+
+  function remediationPanel(record) {
+    if (!isHoldCase(record)) return "";
+    const rem = record.remediation;
+    const resolution = rem?.resolution ?? null;
+    const sourceLabel = rem
+      ? (rem.source === "gemini" ? `${icon("spark")} Gemini đề xuất` : "Đề xuất cục bộ")
+      : "Chưa phân tích";
+    const replacementIntent = resolution?.newIntentId
+      ? state.data.paymentIntents.find((item) => item.id === resolution.newIntentId)
+      : null;
+    const remainingOptions = rem?.options ?? [];
+    const selectableOptions = resolution
+      ? remainingOptions.filter((opt) => opt.id === "reissue_intent" && opt.id !== resolution.action)
+      : remainingOptions;
+    const showChoices = Boolean(rem && selectableOptions.length);
+    return `<section class="remediation-card" aria-labelledby="remediation-title-${escape(record.id)}">
+      <div class="remediation-head">
+        <div class="remediation-title">${icon("spark")} <h3 id="remediation-title-${escape(record.id)}">Trợ lý gợi ý xử lý lỗi</h3></div>
+        <div class="remediation-tags">
+          <span class="tag ${rem?.source === "gemini" ? "good" : "neutral"}">${sourceLabel}</span>
+          <span class="tag neutral">advisory-only</span>
+          <button class="btn compact" type="button" data-action="advise-case" data-value="${escape(record.id)}" ${state.running ? "disabled" : ""}>${rem ? "Phân tích lại" : "Đề xuất xử lý"}</button>
+        </div>
+      </div>
+      ${rem ? `
+        ${rem.geminiFallback ? '<p class="remediation-note">Chưa gọi được Gemini; đang dùng gợi ý cục bộ để bạn tham khảo.</p>' : ""}
+        <div class="remediation-blocks">
+          <div class="remediation-item"><span>Chẩn đoán</span><p>${escape(rem.diagnosis)}</p></div>
+          <div class="remediation-item"><span>Đề xuất cách xử lý</span><p>${escape(rem.proposedFix)}</p></div>
+        </div>
+        <div class="remediation-question" role="status">
+          <strong>Agent hỏi lại bạn</strong>
+          <p>${escape(rem.followUpQuestion)}</p>
+        </div>
+        ${resolution ? `<div class="remediation-confirmed">
+          <div><span class="tag good">Bạn đã xác nhận</span><strong>${escape(resolution.label)}</strong></div>
+          ${resolution.note ? `<p class="remediation-reply">Phản hồi của bạn: “${escape(resolution.note)}”</p>` : ""}
+          <div class="actions">
+            ${resolution.newCaseId ? `<button class="btn compact" type="button" data-action="select-case" data-value="${escape(resolution.newCaseId)}">Mở hồ sơ mới ${escape(resolution.newCaseId)}</button>` : ""}
+            ${resolution.action === "recheck_slip" ? `<button class="btn compact primary" type="button" data-action="use-invoice" data-value="${escape(record.order)}">Mở màn Thanh toán (${escape(record.order)})</button>` : ""}
+          </div>
+          ${replacementIntent ? paymentIntentCard(replacementIntent) : ""}
+        </div>` : ""}
+        ${showChoices ? `<div class="remediation-respond">
+          <label class="control" for="remediation-note">${resolution ? "Ghi chú bổ sung (không bắt buộc)" : "Câu trả lời / ghi chú xác nhận của bạn (không bắt buộc)"}
+            <input id="remediation-note" type="text" maxlength="200" value="${escape(state.remediationNote)}" placeholder="Ví dụ: Đã kiểm tra tại quầy, cấp mã mới giúp khách…">
+          </label>
+          <div class="remediation-options">
+            ${selectableOptions.map((opt) => {
+              const recommended = !resolution && rem.recommendedAction === opt.id;
+              return `<button type="button" class="remediation-opt${recommended ? " is-recommended" : ""}" data-action="confirm-remediation" data-case="${escape(record.id)}" data-remediation="${escape(opt.id)}" ${state.running ? "disabled" : ""}>
+                <span class="remediation-opt-top"><strong>${escape(opt.label)}</strong>${recommended ? '<em class="pick-badge">Đề xuất</em>' : ""}</span>
+                <small>${escape(opt.description)}</small>
+              </button>`;
+            }).join("")}
+          </div>
+        </div>` : ""}
+      ` : '<p class="muted">Bấm <strong>Đề xuất xử lý</strong> để trợ lý tóm tắt nguyên nhân lỗi, gợi ý phương án khắc phục an toàn và hỏi xác nhận của bạn.</p>'}
+      <p class="remediation-foot">Trợ lý chỉ tư vấn và chờ bạn xác nhận; không thể tự mở khóa Safety Hold hoặc chuyển tiền.</p>
+    </section>`;
+  }
+
   function trustops() {
     const cases = state.data.cases;
-    const selected = cases.find((record) => record.id === state.selectedCaseId) ?? cases[0] ?? null;
+    const selected = selectedTrustOpsCase();
     const activeCount = state.data.paymentIntents.filter((intent) => intent.status === "active" && intent.expiresAt > Date.now()).length;
     const heldCount = cases.filter((record) => record.status === "held").length;
     const settledCount = cases.filter((record) => record.status === "settled").length;
-    return hero("TrustOps case console", "Quan sát quyết định deterministic, quyền hạn từng agent và dấu vết settlement chung giữa khách, merchant và TrustOps.") + `
+    return hero("TrustOps case console", "Quan sát quyết định deterministic, quyền hạn từng agent, trợ lý AI đề xuất cách xử lý lỗi và dấu vết settlement chung giữa khách, merchant và TrustOps.") + `
       <section class="trustops-stats" aria-label="Tổng quan TrustOps">
         <div class="stat"><span>Intent đang hiệu lực</span><strong>${activeCount}</strong></div>
         <div class="stat warn-stat"><span>Case đang hold</span><strong>${heldCount}</strong></div>
@@ -950,11 +1039,12 @@ const root = document.querySelector("#app");
               <dt>Intent</dt><dd>${escape(selected.intentId.slice(0, 8))}</dd><dt>Policy</dt><dd>${escape(selected.policy?.decision ?? "Chưa kiểm tra")}</dd></dl>
           </div>
           ${policyDecision(selected)}
+          ${remediationPanel(selected)}
           ${agentRun(selected.agentRun, selected, true)}
           <section class="case-events-panel"><h3>Audit events</h3>${caseEvents(selected)}</section>
           <div class="trustops-actions">
             ${selected.status === "held" ? `<button class="btn danger" type="button" data-action="review-case" data-value="${escape(selected.id)}">Giữ Safety Hold</button>` : ""}
-            <p>Quyền TrustOps: chỉ có thể ghi nhận giữ HOLD. Không có nút release tiền hay override Policy Guardian.</p>
+            <p>Quyền TrustOps: chỉ có thể ghi nhận giữ HOLD hoặc chọn phương án an toàn do bạn xác nhận. Không có nút release tiền hay override Policy Guardian.</p>
           </div>` : '<p class="empty">Chọn hoặc tạo case để xem workflow.</p>'}
         </section>
       </div>`;
@@ -1064,6 +1154,9 @@ const root = document.querySelector("#app");
       const checkButton = root.querySelector('[data-action="check"]');
       if (checkButton) checkButton.disabled = !qrReady();
     }
+    if (event.target.id === "remediation-note") {
+      state.remediationNote = event.target.value;
+    }
   });
 
   root.addEventListener("change", (event) => {
@@ -1121,8 +1214,15 @@ const root = document.querySelector("#app");
       case "nav":
         if (!pages[value]) break;
         state.page = value;
-        if (["ledger", "cashier", "trustops"].includes(value)) void busy(async () => { state.data = await api("bootstrap"); });
-        else render();
+        if (value === "trustops") {
+          void busy(async () => {
+            state.data = await api("bootstrap");
+            const selected = selectedTrustOpsCase();
+            if (isHoldCase(selected) && !selected.remediation) await adviseCase(selected.id);
+          });
+        } else if (["ledger", "cashier"].includes(value)) {
+          void busy(async () => { state.data = await api("bootstrap"); });
+        } else render();
         break;
       case "privacy":
         document.querySelector("#privacy").showModal();
@@ -1145,7 +1245,11 @@ const root = document.querySelector("#app");
         state.engine = value;
         remember("engine", value);
         if (state.page === "checkout") void busy(suggest);
-        else render();
+        else if (state.page === "trustops") {
+          const selected = selectedTrustOpsCase();
+          if (isHoldCase(selected)) void busy(() => adviseCase(selected.id, true));
+          else render();
+        } else render();
         break;
       case "new-session":
         void busy(async () => {
@@ -1156,6 +1260,7 @@ const root = document.querySelector("#app");
           state.lastIntent = null;
           state.activeIntent = null;
           state.selectedCaseId = "";
+          state.remediationNote = "";
           await chooseScenario(featuredScenario);
         });
         break;
@@ -1233,7 +1338,18 @@ const root = document.querySelector("#app");
         break;
       case "select-case":
         state.selectedCaseId = value;
-        render();
+        state.remediationNote = "";
+        if (isHoldCase(selectedTrustOpsCase()) && !selectedTrustOpsCase()?.remediation) {
+          void busy(() => adviseCase(value));
+        } else render();
+        break;
+      case "advise-case":
+        void busy(() => adviseCase(value, true));
+        break;
+      case "confirm-remediation":
+        if (control.dataset.case && control.dataset.remediation) {
+          void busy(() => confirmRemediation(control.dataset.case, control.dataset.remediation));
+        }
         break;
       case "review-case":
         void busy(async () => {

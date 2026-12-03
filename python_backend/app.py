@@ -13,11 +13,11 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from .agent import (
-    SESSION_ID, RequestError, check_qr, clear_history, confirm, create_invoice, create_payment_intent,
-    external_scan, review_held_case, sample_qr, suggest,
+    SESSION_ID, RequestError, advise_held_case, check_qr, clear_history, confirm, create_invoice,
+    create_payment_intent, external_scan, remediate_held_case, review_held_case, sample_qr, suggest,
 )
 from .demo_data import bootstrap, fresh_session
-from .gemini import DEFAULT_MODEL, amount_choice, location_choice
+from .gemini import DEFAULT_MODEL, amount_choice, location_choice, remediation_advice
 from .store import SESSION_TTL, SessionStore
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -31,6 +31,8 @@ POST_ROUTES = {
     "/api/cashier/invoices": create_invoice,
     "/api/cashier/intents": create_payment_intent,
     "/api/ops/cases/decision": review_held_case,
+    "/api/ops/cases/advise": advise_held_case,
+    "/api/ops/cases/remediate": remediate_held_case,
     "/api/privacy/history": clear_history,
 }
 HEADERS = {
@@ -136,6 +138,10 @@ class DemoHandler(BaseHTTPRequestHandler):
                 action = partial(action, location_choice=choice, amount_choice=suggested_amount)
             else:
                 action = partial(action, location_choice=choice)
+        elif action is advise_held_case:
+            current_state = self.server.store.read(session_id)
+            outcome = remediation_advice(current_state, data, self.server.gemini_key, self.server.gemini_model)
+            action = partial(action, remediation_outcome=outcome)
         return self.server.store.update(session_id, action, data), cookie
 
     @staticmethod

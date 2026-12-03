@@ -148,6 +148,7 @@ function publicCase(record) {
     policy: record.policy,
     agentRun: record.agentRun,
     events: record.events,
+    remediation: record.remediation ?? null,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
@@ -351,6 +352,165 @@ async function geminiAmountChoice(state, input, resolvedShopId, env) {
     amount: aliases.get(parsed.choice),
     source: "gemini",
     reason: reason || "Gemini chọn từ tần suất và khung giờ quen thuộc.",
+  };
+}
+
+function allowedRemediationOptions(state, record, now) {
+  const invoice = state.invoices.find((item) => item.code === record.order);
+  const hasOpenInvoice = Boolean(invoice && invoice.status === "open");
+  const hasReplacementActive = (state.paymentIntents ?? []).some(
+    (item) => item.order === record.order && item.id !== record.intentId && item.status === "active" && item.expiresAt > now,
+  );
+  const options = [];
+  if (hasOpenInvoice && !hasReplacementActive && record.remediation?.resolution?.action !== "reissue_intent") {
+    options.push({
+      id: "reissue_intent",
+      label: `Khóa mã lỗi & phát hành QR mới cho ${record.order}`,
+      description: "Giữ khóa vĩnh viễn mã QR hiện tại và tạo Payment Intent mới có chữ ký, nonce mới cho hóa đơn đang mở.",
+    });
+  }
+  options.push({
+    id: "recheck_slip",
+    label: "Hỏi khách đối chiếu lại phiếu trên màn Thanh toán",
+    description: "Giữ trạng thái chặn với mã hiện tại và hướng dẫn khách kiểm tra lại mã đơn in trên phiếu trước khi quét lại.",
+  });
+  options.push({
+    id: "keep_hold",
+    label: "Giữ nguyên Safety Hold & kết thúc rà soát",
+    description: "Ghi nhận giữ nguyên Safety Hold trên hồ sơ TrustOps; không giải phóng giao dịch và không phát hành mã mới.",
+  });
+  return options;
+}
+
+function localRemediationAdvice(state, record, options, geminiUnavailable = false) {
+  const reasons = record.policy?.reasonCodes ?? [];
+  const shopName = shopById(record.merchantId)?.name ?? record.merchantId;
+  const ids = options.map((item) => item.id);
+  const pick = (preferred) => (ids.includes(preferred) ? preferred : ids[0]);
+
+  let diagnosis = `Hồ sơ ${record.id} cho hóa đơn ${record.order} (${shopName}) đang tạm dừng để chờ xác minh thêm.`;
+  let proposedFix = "Giữ trạng thái Safety Hold với mã QR hiện tại, đối chiếu lại phiếu thu ngân và chỉ đi tiếp khi có mã QR hợp lệ mới.";
+  let followUpQuestion = `Bạn xác nhận muốn xử lý hồ sơ ${record.id} theo phương án nào dưới đây?`;
+  let recommendedAction = pick("keep_hold");
+
+  if (reasons.includes("INTENT_SIGNATURE_INVALID")) {
+    diagnosis = `Chữ ký HMAC trên mã QR không khớp với bản ghi đã phát hành cho hóa đơn ${record.order} (có thể mã bị lỗi sao chép/in ấn hoặc bị chỉnh sửa).`;
+    proposedFix = ids.includes("reissue_intent")
+      ? `Giữ khóa vĩnh viễn mã QR bị lệch chữ ký này, kiểm tra quầy ${shopName} và phát hành một Payment Intent mới cho hóa đơn ${record.order}.`
+      : `Giữ nguyên Safety Hold để khóa mã QR lệch chữ ký và kiểm tra lại mã trưng bày tại quầy ${shopName}.`;
+    followUpQuestion = ids.includes("reissue_intent")
+      ? `Bạn đã kiểm tra tại quầy ${shopName} chưa? Bạn muốn khóa mã lỗi và phát hành QR mới cho hóa đơn ${record.order}, hay giữ nguyên Safety Hold?`
+      : `Bạn xác nhận giữ nguyên Safety Hold cho hồ sơ ${record.id} và kiểm tra lại mã QR tại quầy chứ?`;
+    recommendedAction = pick("reissue_intent");
+  } else if (reasons.includes("INTENT_MISMATCH")) {
+    diagnosis = `Mã QR đã ký thuộc hóa đơn ${record.order} nhưng đang được quét cùng một phiếu/quầy khác nên dữ liệu không khớp.`;
+    proposedFix = `Giữ chặn lượt quét lệch hiện tại, đề nghị khách kiểm tra lại mã in trên phiếu rồi đối chiếu đúng QR tương ứng với hóa đơn của khách.`;
+    followUpQuestion = `Bạn muốn hướng dẫn khách kiểm tra lại mã trên phiếu ở màn Thanh toán, giữ nguyên Safety Hold, hay phát hành lại QR mới cho hóa đơn ${record.order}?`;
+    recommendedAction = pick("recheck_slip");
+  } else if (reasons.includes("INTENT_EXPIRED")) {
+    diagnosis = `Payment Intent cho hóa đơn ${record.order} đã quá thời hạn hiệu lực 5 phút nên không thể mở bản xem trước.`;
+    proposedFix = ids.includes("reissue_intent")
+      ? `Giữ đóng mã hết hạn và phát hành một Payment Intent mới cho hóa đơn ${record.order} để khách quét lại.`
+      : `Giữ đóng mã hết hạn và kiểm tra trạng thái hóa đơn ${record.order} tại quầy thu ngân.`;
+    followUpQuestion = ids.includes("reissue_intent")
+      ? `Khách vẫn đang chờ thanh toán hóa đơn ${record.order} chứ? Bạn có muốn phát hành Payment Intent mới không?`
+      : `Bạn xác nhận giữ đóng hồ sơ hết hạn này chứ?`;
+    recommendedAction = pick("reissue_intent");
+  } else if (reasons.includes("CASE_REVIEWED_KEEP_HOLD") || reasons.includes("INTENT_HELD")) {
+    diagnosis = `Mã QR của hóa đơn ${record.order} đã bị khóa ở trạng thái Safety Hold nên mọi lượt quét lại đều tiếp tục bị chặn.`;
+    proposedFix = ids.includes("reissue_intent")
+      ? `Không mở khóa lại mã QR cũ; nếu khách cần thanh toán hóa đơn ${record.order}, hãy phát hành một Payment Intent hoàn toàn mới.`
+      : `Giữ nguyên trạng thái chặn cho mã QR cũ và ghi nhận kết thúc rà soát.`;
+    followUpQuestion = ids.includes("reissue_intent")
+      ? `Bạn muốn phát hành một Payment Intent mới cho hóa đơn ${record.order} (giữ khóa mã cũ), hay vẫn giữ nguyên trạng thái đóng?`
+      : `Bạn xác nhận giữ nguyên Safety Hold cho hồ sơ ${record.id} chứ?`;
+    recommendedAction = pick("keep_hold");
+  }
+
+  return {
+    source: "local_advisor",
+    authority: "advisory-only",
+    geminiFallback: geminiUnavailable,
+    diagnosis,
+    proposedFix,
+    followUpQuestion,
+    recommendedAction,
+    options,
+  };
+}
+
+async function geminiRemediationAdvice(state, input, now, env) {
+  const engine = input.engine;
+  if (engine !== undefined && engine !== null && engine !== "" && engine !== "local" && engine !== "gemini") {
+    throw new RequestError("Chế độ tư vấn không hợp lệ.");
+  }
+  if (!TRUSTFLOW_CASE_ID.test(input.caseId ?? "")) {
+    throw new RequestError("Mã case TrustFlow chưa hợp lệ.");
+  }
+  const record = (state.cases ?? []).find((item) => item.id === input.caseId);
+  if (!record) throw new RequestError("Không tìm thấy case TrustFlow.", 404);
+  if (!["held", "reviewed"].includes(record.status) && record.policy?.decision !== "HOLD") {
+    throw new RequestError("Chỉ case đang tạm giữ hoặc cần rà soát mới cần đề xuất xử lý lỗi.", 409);
+  }
+  const options = allowedRemediationOptions(state, record, now);
+  if (engine === "local") return { mode: "local", advice: null };
+  const key = env.GEMINI_API_KEY?.trim();
+  if (!key) return { mode: "local", advice: null };
+  const models = geminiModels(env);
+  if (!models) return { mode: "gemini_unavailable", advice: null };
+
+  const shopName = shopById(record.merchantId)?.name ?? record.merchantId;
+  const allowedIds = options.map((item) => item.id);
+  const evidence = {
+    caseId: record.id,
+    order: record.order,
+    merchant: shopName,
+    caseStatus: record.status,
+    policyDecision: record.policy?.decision ?? "HOLD",
+    reasonCodes: record.policy?.reasonCodes ?? [],
+    failedSteps: (record.agentRun ?? [])
+      .filter((item) => item.status !== "passed")
+      .map((item) => ({ agent: item.agent, status: item.status, authority: item.authority })),
+    allowedActions: options.map(({ id, label }) => ({ id, label })),
+  };
+  const instruction =
+    "You are an advisory-only TrustOps assistant for a simulated payment verification demo. " +
+    "Explain the detected issue calmly and neutrally in Vietnamese (never accuse fraud without proof), " +
+    "propose a concrete safe fix (never suggest silently releasing a HOLD or moving money automatically), " +
+    "and ask a direct confirmation question back to the user/operator so they choose one of allowedActions. " +
+    "Keep diagnosis under 220 chars, proposedFix under 250 chars, and followUpQuestion under 220 chars.";
+
+  const parsed = await callGeminiJson(key, models, instruction, evidence, {
+    type: "OBJECT",
+    required: ["diagnosis", "proposedFix", "followUpQuestion", "recommendedAction"],
+    properties: {
+      diagnosis: { type: "STRING" },
+      proposedFix: { type: "STRING" },
+      followUpQuestion: { type: "STRING" },
+      recommendedAction: { type: "STRING", enum: allowedIds },
+    },
+  });
+  if (!parsed || !allowedIds.includes(parsed.recommendedAction)) {
+    return { mode: "gemini_unavailable", advice: null };
+  }
+  const diagnosis = String(parsed.diagnosis ?? "").trim().slice(0, 260);
+  const proposedFix = String(parsed.proposedFix ?? "").trim().slice(0, 300);
+  const followUpQuestion = String(parsed.followUpQuestion ?? "").trim().slice(0, 260);
+  if (!diagnosis || !proposedFix || !followUpQuestion) {
+    return { mode: "gemini_unavailable", advice: null };
+  }
+  return {
+    mode: "gemini",
+    advice: {
+      source: "gemini",
+      authority: "advisory-only",
+      geminiFallback: false,
+      diagnosis,
+      proposedFix,
+      followUpQuestion,
+      recommendedAction: parsed.recommendedAction,
+      options,
+    },
   };
 }
 
@@ -951,7 +1111,7 @@ function sampleQr(state, params) {
   return { payload, title };
 }
 
-async function issuePaymentIntent(state, input, now, env) {
+async function issuePaymentIntent(state, input, now, env, { allowSupersedeHeld = false, parentCaseId = null } = {}) {
   const code = normalizeOrder(input.order);
   if (!code) throw new RequestError("Nhập mã hóa đơn để phát hành Payment Intent.");
   const invoice = state.invoices.find((item) => item.code === code);
@@ -964,7 +1124,8 @@ async function issuePaymentIntent(state, input, now, env) {
   if (!shop) throw new RequestError("Không tìm thấy hồ sơ quầy.", 409);
   const intents = state.paymentIntents ?? (state.paymentIntents = []);
   const cases = state.cases ?? (state.cases = []);
-  const active = intents.find((item) => item.order === invoice.code && ["active", "held"].includes(item.status) && item.expiresAt > now);
+  const blockingStatuses = allowSupersedeHeld ? ["active"] : ["active", "held"];
+  const active = intents.find((item) => item.order === invoice.code && blockingStatuses.includes(item.status) && item.expiresAt > now);
   if (active) {
     throw new RequestError("Payment Intent đang còn hiệu lực cho hóa đơn này. Hãy dùng QR đã phát hành.", 409);
   }
@@ -991,20 +1152,142 @@ async function issuePaymentIntent(state, input, now, env) {
     policy: null,
     agentRun: [],
     events: [],
+    remediation: null,
     createdAt: now,
     updatedAt: now,
   };
   intent.caseId = caseRecord.id;
   intent.signature = await signIntent(intent, env);
   intents.push(intent);
-  addCaseEvent(caseRecord, "INTENT_ISSUED", "Merchant Trust Terminal",
-    "Merchant phát hành Payment Intent có hạn dùng cho hóa đơn " + invoice.code + ".", now);
+  addCaseEvent(caseRecord, "INTENT_ISSUED", parentCaseId ? "TrustOps remediation (user confirmed)" : "Merchant Trust Terminal",
+    parentCaseId
+      ? `Phát hành Payment Intent mới cho hóa đơn ${invoice.code} sau khi người dùng xác nhận thay thế mã lỗi từ ${parentCaseId}.`
+      : "Merchant phát hành Payment Intent có hạn dùng cho hóa đơn " + invoice.code + ".", now);
   cases.unshift(caseRecord);
   return {
     intent: publicIntent(intent),
     case: publicCase(caseRecord),
     payload: [TRUSTFLOW_PREFIX, intent.id, intent.signature].join("|"),
     title: "Payment Intent " + invoice.code,
+  };
+}
+
+function adviseHeldCase(state, input, now, geminiOutcome) {
+  if (!TRUSTFLOW_CASE_ID.test(input.caseId ?? "")) {
+    throw new RequestError("Mã case TrustFlow chưa hợp lệ.");
+  }
+  const record = (state.cases ?? []).find((item) => item.id === input.caseId);
+  if (!record) throw new RequestError("Không tìm thấy case TrustFlow.", 404);
+  if (!["held", "reviewed"].includes(record.status) && record.policy?.decision !== "HOLD") {
+    throw new RequestError("Chỉ case đang tạm giữ hoặc cần rà soát mới cần đề xuất xử lý lỗi.", 409);
+  }
+  const options = allowedRemediationOptions(state, record, now);
+  const baseAdvice = geminiOutcome?.advice
+    ? { ...geminiOutcome.advice, options }
+    : localRemediationAdvice(state, record, options, geminiOutcome?.mode === "gemini_unavailable");
+  if (!options.some((item) => item.id === baseAdvice.recommendedAction)) {
+    baseAdvice.recommendedAction = options[0]?.id ?? "keep_hold";
+  }
+  const previousResolution = record.remediation?.resolution ?? null;
+  const previousSource = record.remediation?.source ?? null;
+  record.remediation = {
+    ...baseAdvice,
+    generatedAt: now,
+    resolution: previousResolution,
+  };
+  if (previousSource !== baseAdvice.source) {
+    const actor = baseAdvice.source === "gemini" ? "TrustOps AI Advisor (Gemini)" : "TrustOps AI Advisor (Local)";
+    addCaseEvent(
+      record, "AI_REMEDIATION_PROPOSED", actor,
+      `Đề xuất hướng xử lý (chỉ tư vấn, chờ người dùng xác nhận): ${baseAdvice.proposedFix}`, now,
+    );
+  }
+  return { case: publicCase(record), remediation: record.remediation };
+}
+
+async function remediateHeldCase(state, input, now, env) {
+  if (!TRUSTFLOW_CASE_ID.test(input.caseId ?? "")) {
+    throw new RequestError("Mã case TrustFlow chưa hợp lệ.");
+  }
+  const action = input.action;
+  if (!["keep_hold", "reissue_intent", "recheck_slip"].includes(action)) {
+    throw new RequestError("Phương án xử lý không hợp lệ. Không tác nhân nào được phép tự giải phóng giao dịch.");
+  }
+  const record = (state.cases ?? []).find((item) => item.id === input.caseId);
+  if (!record) throw new RequestError("Không tìm thấy case TrustFlow.", 404);
+  if (!["held", "reviewed"].includes(record.status) && record.policy?.decision !== "HOLD") {
+    throw new RequestError("Chỉ case đang tạm giữ hoặc đã rà soát mới có thể xác nhận xử lý.", 409);
+  }
+  const note = typeof input.note === "string"
+    ? input.note.replace(/\s+/g, " ").trim().slice(0, 200)
+    : "";
+  const intent = (state.paymentIntents ?? []).find((item) => item.id === record.intentId);
+  if (intent && intent.status === "active") intent.status = "held";
+  const wasHeld = record.status === "held";
+  record.status = "reviewed";
+
+  if (!record.remediation) {
+    const options = allowedRemediationOptions(state, record, now);
+    record.remediation = { ...localRemediationAdvice(state, record, options, false), generatedAt: now, resolution: null };
+  }
+
+  let newIntent = null;
+  let openCheckoutOrder = null;
+  let label = "Giữ nguyên Safety Hold";
+
+  if (action === "keep_hold") {
+    label = "Giữ nguyên Safety Hold & kết thúc rà soát";
+    addCaseEvent(
+      record, wasHeld ? "HOLD_REVIEWED" : "REMEDIATION_CONFIRMED", "TrustOps reviewer",
+      "Người dùng xác nhận giữ Safety Hold; không có giao dịch nào được giải phóng." + (note ? ` Ghi chú: ${note}` : ""), now,
+    );
+  } else if (action === "recheck_slip") {
+    label = "Yêu cầu khách kiểm tra lại mã trên phiếu";
+    openCheckoutOrder = record.order;
+    if (wasHeld) {
+      addCaseEvent(record, "HOLD_REVIEWED", "TrustOps reviewer",
+        "Giữ Safety Hold cho mã QR hiện tại trước khi hướng dẫn khách đối chiếu lại phiếu.", now);
+    }
+    addCaseEvent(
+      record, "REMEDIATION_CONFIRMED", "TrustOps reviewer",
+      `Người dùng xác nhận phương án hướng dẫn khách kiểm tra lại mã đơn trên phiếu.` + (note ? ` Ghi chú: ${note}` : ""), now,
+    );
+  } else if (action === "reissue_intent") {
+    label = `Khóa mã lỗi & phát hành Payment Intent mới cho ${record.order}`;
+    if (record.remediation?.resolution?.action === "reissue_intent") {
+      throw new RequestError("Case này đã phát hành Payment Intent thay thế trước đó.", 409);
+    }
+    if (wasHeld) {
+      addCaseEvent(record, "HOLD_REVIEWED", "TrustOps reviewer",
+        "Giữ khóa vĩnh viễn mã QR lỗi theo xác nhận của người dùng trước khi cấp mã mới.", now);
+    }
+    newIntent = await issuePaymentIntent(
+      state, { order: record.order }, now, env,
+      { allowSupersedeHeld: true, parentCaseId: record.id },
+    );
+    addCaseEvent(
+      record, "REMEDIATION_REISSUED", "TrustOps reviewer",
+      `Người dùng xác nhận phát hành Payment Intent mới (${newIntent.case.id}) cho hóa đơn ${record.order}; mã QR cũ vẫn bị khóa.` + (note ? ` Ghi chú: ${note}` : ""), now,
+    );
+  }
+
+  record.remediation = {
+    ...record.remediation,
+    options: allowedRemediationOptions(state, record, now),
+    resolution: {
+      action,
+      label,
+      note: note || null,
+      resolvedAt: now,
+      newCaseId: newIntent?.case?.id ?? null,
+      newIntentId: newIntent?.intent?.id ?? null,
+    },
+  };
+  return {
+    case: publicCase(record),
+    remediation: record.remediation,
+    newIntent,
+    openCheckoutOrder,
   };
 }
 
@@ -1164,12 +1447,15 @@ export async function handle(request, store, assets, env = {}) {
     if (origin && origin !== url.origin && request.headers.get("sec-fetch-site") !== "same-origin") throw new RequestError("Yêu cầu cần đến từ trang demo.", 403);
     const input = await bodyJson(request);
     if (route === "/api/session/new") return json(sessionOverview(freshSession(), env), 200, cookie);
+    const now = Date.now();
     const locationChoice = route === "/api/agent/suggest" || (route === "/api/agent/check" && !externalScan(input.qr))
       ? await geminiLocationChoice(input, env) : null;
     const amountChoice = route === "/api/agent/suggest"
       ? await geminiAmountChoice((await store.read(session)).state, input, locationChoice, env)
       : null;
-    const now = Date.now();
+    const remediationOutcome = route === "/api/ops/cases/advise"
+      ? await geminiRemediationAdvice((await store.read(session)).state, input, now, env)
+      : null;
 
     const result = await transact(store, session, async (state) => {
       switch (route) {
@@ -1198,6 +1484,10 @@ export async function handle(request, store, assets, env = {}) {
           return issuePaymentIntent(state, input, now, env);
         case "/api/ops/cases/decision":
           return reviewHeldCase(state, input, now);
+        case "/api/ops/cases/advise":
+          return adviseHeldCase(state, input, now, remediationOutcome);
+        case "/api/ops/cases/remediate":
+          return remediateHeldCase(state, input, now, env);
         case "/api/privacy/history":
           state.historyCleared = true;
           state.draft = null;

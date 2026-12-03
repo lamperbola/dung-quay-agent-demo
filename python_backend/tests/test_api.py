@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from python_backend.app import DemoServer
 from python_backend.payment_qr import emv_crc16
@@ -424,3 +424,86 @@ class PythonApiTest(TestCase):
         self.assertIn("INTENT_SIGNATURE_INVALID", held_tampered["policy"]["reasonCodes"])
         by_label_tampered = {item["label"]: item["status"] for item in held_tampered["fields"]}
         self.assertEqual(by_label_tampered["Chữ ký QR"], "mismatch")
+
+    def test_trustops_ai_remediation_advisor_and_user_confirmation(self):
+        self.call("bootstrap")
+        issued = self.call("cashier/intents", {"order": "B-3502"})
+        tampered = issued["payload"][:-1] + ("b" if issued["payload"].endswith("a") else "a")
+        held = self.call("agent/check", {"order": "B-3502", "qr": {"kind": "payload", "payload": tampered}})
+        self.assertEqual(held["case"]["status"], "held")
+
+        local_advice = self.call("ops/cases/advise", {"caseId": held["case"]["id"], "engine": "local"})
+        self.assertEqual(local_advice["remediation"]["source"], "local_advisor")
+        self.assertEqual(local_advice["remediation"]["authority"], "advisory-only")
+        self.assertEqual(local_advice["remediation"]["recommendedAction"], "reissue_intent")
+        self.assertIn("B-3502", local_advice["remediation"]["followUpQuestion"])
+
+        with patch.object(self.server, "gemini_key", "test-key"), \
+             patch("python_backend.gemini.HTTPSConnection") as connection:
+            conn = connection.return_value
+            response = MagicMock(status=200)
+            response.read.return_value = json.dumps({
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [{
+                            "text": json.dumps({
+                                "diagnosis": "Chữ ký QR cho hóa đơn B-3502 không khớp bản ghi đã phát hành.",
+                                "proposedFix": "Khóa vĩnh viễn mã lỗi này và cấp Payment Intent mới cho B-3502.",
+                                "followUpQuestion": "Bạn đã kiểm tra tại Bún Quầy 02 chưa và muốn cấp QR mới không?",
+                                "recommendedAction": "reissue_intent",
+                            })
+                        }]
+                    },
+                }]
+            }).encode()
+            conn.getresponse.return_value.__enter__.return_value = response
+
+            gemini_advice = self.call("ops/cases/advise", {"caseId": held["case"]["id"], "engine": "gemini"})
+            self.assertEqual(gemini_advice["remediation"]["source"], "gemini")
+            self.assertEqual(gemini_advice["remediation"]["authority"], "advisory-only")
+            self.assertTrue(any(ev["type"] == "AI_REMEDIATION_PROPOSED" for ev in gemini_advice["case"]["events"]))
+
+        self.call("ops/cases/remediate", {"caseId": held["case"]["id"], "action": "release_hold"}, status=400)
+
+        remediated = self.call("ops/cases/remediate", {
+            "caseId": held["case"]["id"],
+            "action": "reissue_intent",
+            "note": "Đã kiểm tra tại quầy, cấp mã mới.",
+        })
+        self.assertEqual(remediated["case"]["status"], "reviewed")
+        self.assertEqual(remediated["remediation"]["resolution"]["action"], "reissue_intent")
+        self.assertIsNotNone(remediated["newIntent"])
+        self.assertNotEqual(remediated["newIntent"]["intent"]["id"], issued["intent"]["id"])
+
+        retry_old = self.call("agent/check", {
+            "order": "B-3502",
+            "qr": {"kind": "payload", "payload": issued["payload"]},
+        })
+        self.assertEqual(retry_old["policy"]["decision"], "HOLD")
+        self.assertIn("CASE_REVIEWED_KEEP_HOLD", retry_old["policy"]["reasonCodes"])
+
+        checked_new = self.call("agent/check", {
+            "order": "B-3502",
+            "qr": {"kind": "payload", "payload": remediated["newIntent"]["payload"]},
+        })
+        self.assertEqual(checked_new["policy"]["decision"], "ALLOW")
+        settled = self.call("agent/confirm", {"confirmed": True, "draft": checked_new["preview"]["id"]})
+        self.assertEqual(settled["receipt"]["order"], "B-3502")
+
+        self.call("ops/cases/remediate", {"caseId": held["case"]["id"], "action": "reissue_intent"}, status=409)
+
+        issued_other = self.call("cashier/intents", {"order": "A-4901"})
+        held_mismatch = self.call("agent/check", {
+            "order": "A-3501",
+            "qr": {"kind": "payload", "payload": issued_other["payload"]},
+        })
+        mismatch_advice = self.call("ops/cases/advise", {"caseId": held_mismatch["case"]["id"], "engine": "local"})
+        self.assertEqual(mismatch_advice["remediation"]["recommendedAction"], "recheck_slip")
+        slip_confirmed = self.call("ops/cases/remediate", {
+            "caseId": held_mismatch["case"]["id"],
+            "action": "recheck_slip",
+            "note": "Hướng dẫn khách kiểm tra lại phiếu A-3501.",
+        })
+        self.assertEqual(slip_confirmed["case"]["status"], "reviewed")
+        self.assertEqual(slip_confirmed["openCheckoutOrder"], "A-4901")

@@ -408,3 +408,82 @@ test("Exposes all grouped demo scenarios and verifies key new flows end to end",
   assert.ok(heldTampered.policy.reasonCodes.includes("INTENT_SIGNATURE_INVALID"));
   assert.equal(heldTampered.fields.find((item) => item.label === "Chữ ký QR")?.status, "mismatch");
 });
+
+test("Advises safe TrustOps remediation via Gemini or local advisor and requires user confirmation", async (t) => {
+  const remote = t.mock.method(globalThis, "fetch", async () => Response.json({
+    candidates: [{
+      finishReason: "STOP",
+      content: {
+        parts: [{
+          text: JSON.stringify({
+            diagnosis: "Chữ ký QR của hóa đơn B-3502 không khớp bản ghi đã phát hành.",
+            proposedFix: "Giữ khóa mã lỗi hiện tại và phát hành Payment Intent mới cho B-3502.",
+            followUpQuestion: "Bạn đã kiểm tra tại Bún Quầy 02 chưa và có muốn cấp QR mới cho B-3502 không?",
+            recommendedAction: "reissue_intent",
+          }),
+        }],
+      },
+    }],
+  }));
+  const call = client(memoryStore(), { GEMINI_API_KEY: "test-key", GEMINI_MODEL: "gemini-demo-test" });
+  await call("bootstrap");
+  const issued = await call("cashier/intents", { order: "B-3502" });
+  const tampered = issued.payload.slice(0, -1) + (issued.payload.endsWith("a") ? "b" : "a");
+  const held = await call("agent/check", { order: "B-3502", qr: { kind: "payload", payload: tampered } });
+  assert.equal(held.case.status, "held");
+
+  const localAdvice = await call("ops/cases/advise", { caseId: held.case.id, engine: "local" });
+  assert.equal(localAdvice.remediation.source, "local_advisor");
+  assert.equal(localAdvice.remediation.authority, "advisory-only");
+  assert.equal(localAdvice.remediation.recommendedAction, "reissue_intent");
+  assert.ok(localAdvice.remediation.followUpQuestion.includes("B-3502"));
+  assert.equal(remote.mock.callCount(), 0);
+
+  const geminiAdvice = await call("ops/cases/advise", { caseId: held.case.id, engine: "gemini" });
+  assert.equal(geminiAdvice.remediation.source, "gemini");
+  assert.equal(geminiAdvice.remediation.authority, "advisory-only");
+  assert.equal(geminiAdvice.remediation.recommendedAction, "reissue_intent");
+  assert.ok(geminiAdvice.case.events.some((event) => event.type === "AI_REMEDIATION_PROPOSED"));
+  assert.equal(remote.mock.callCount(), 1);
+
+  await call("ops/cases/remediate", { caseId: held.case.id, action: "release_hold" }, 400);
+
+  const remediated = await call("ops/cases/remediate", {
+    caseId: held.case.id,
+    action: "reissue_intent",
+    note: "Đã kiểm tra quầy, cấp mã mới cho khách.",
+  });
+  assert.equal(remediated.case.status, "reviewed");
+  assert.equal(remediated.remediation.resolution.action, "reissue_intent");
+  assert.equal(remediated.remediation.resolution.note, "Đã kiểm tra quầy, cấp mã mới cho khách.");
+  assert.ok(remediated.newIntent);
+  assert.notEqual(remediated.newIntent.intent.id, issued.intent.id);
+
+  // Old intent remains permanently blocked even after re-issuing a replacement intent
+  const retryOld = await call("agent/check", { order: "B-3502", qr: payload(issued) });
+  assert.equal(retryOld.policy.decision, "HOLD");
+  assert.ok(retryOld.policy.reasonCodes.includes("CASE_REVIEWED_KEEP_HOLD"));
+
+  // Replacement intent works end to end and settles cleanly
+  const checkedNew = await call("agent/check", { order: "B-3502", qr: payload(remediated.newIntent) });
+  assert.equal(checkedNew.policy.decision, "ALLOW");
+  assert.ok(checkedNew.preview);
+  const settled = await call("agent/confirm", { confirmed: true, draft: checkedNew.preview.id });
+  assert.equal(settled.receipt.order, "B-3502");
+
+  // Re-issuing a second time on the same case is rejected
+  await call("ops/cases/remediate", { caseId: held.case.id, action: "reissue_intent" }, 409);
+
+  // Also verify recheck_slip flow on an INTENT_MISMATCH case
+  const issuedOther = await call("cashier/intents", { order: "A-4901" });
+  const heldMismatch = await call("agent/check", { order: "A-3501", qr: payload(issuedOther) });
+  const mismatchAdvice = await call("ops/cases/advise", { caseId: heldMismatch.case.id, engine: "local" });
+  assert.equal(mismatchAdvice.remediation.recommendedAction, "recheck_slip");
+  const slipConfirmed = await call("ops/cases/remediate", {
+    caseId: heldMismatch.case.id,
+    action: "recheck_slip",
+    note: "Đề nghị khách xem lại phiếu A-3501.",
+  });
+  assert.equal(slipConfirmed.case.status, "reviewed");
+  assert.equal(slipConfirmed.openCheckoutOrder, "A-4901");
+});

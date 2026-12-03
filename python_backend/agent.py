@@ -679,7 +679,7 @@ def create_invoice(state, data):
     return {"invoice": public_invoice(invoice), "payload": demo_payload(shop.payee, amount, code)}
 
 
-def create_payment_intent(state, data):
+def create_payment_intent(state, data, *, allow_supersede_held=False, parent_case_id=None):
     code = normalize_order(data.get("order"))
     if not code:
         raise RequestError("Nhập mã hóa đơn để phát hành Payment Intent.")
@@ -696,8 +696,9 @@ def create_payment_intent(state, data):
     intents = state.setdefault("paymentIntents", [])
     cases = state.setdefault("cases", [])
     now = time_ns() // 1_000_000
+    blocking = ("active",) if allow_supersede_held else ("active", "held")
     active = next((item for item in intents
-                   if item["order"] == invoice["code"] and item["status"] in ("active", "held") and item["expiresAt"] > now), None)
+                   if item["order"] == invoice["code"] and item["status"] in blocking and item["expiresAt"] > now), None)
     if active:
         raise RequestError("Payment Intent đang còn hiệu lực cho hóa đơn này. Hãy dùng QR đã phát hành.", 409)
     if len(intents) >= 100:
@@ -713,19 +714,230 @@ def create_payment_intent(state, data):
     case_record = {
         "id": f"TF-{uuid4().hex[:8].upper()}", "intentId": intent["id"],
         "merchantId": shop.id, "order": invoice["code"], "status": "issued",
-        "policy": None, "agentRun": [], "events": [], "createdAt": now, "updatedAt": now,
+        "policy": None, "agentRun": [], "events": [], "remediation": None,
+        "createdAt": now, "updatedAt": now,
     }
     intent["caseId"] = case_record["id"]
     intent["signature"] = sign_intent(intent)
     intents.append(intent)
-    add_case_event(case_record, "INTENT_ISSUED", "Merchant Trust Terminal",
-                   f"Merchant phát hành Payment Intent có hạn dùng cho hóa đơn {invoice['code']}.", now)
+    actor = "TrustOps remediation (user confirmed)" if parent_case_id else "Merchant Trust Terminal"
+    msg = (
+        f"Phát hành Payment Intent mới cho hóa đơn {invoice['code']} sau khi người dùng xác nhận thay thế mã lỗi từ {parent_case_id}."
+        if parent_case_id else f"Merchant phát hành Payment Intent có hạn dùng cho hóa đơn {invoice['code']}."
+    )
+    add_case_event(case_record, "INTENT_ISSUED", actor, msg, now)
     cases.insert(0, case_record)
     return {
         "intent": public_payment_intent(intent),
         "case": public_case(case_record),
         "payload": f"{TRUSTFLOW_PREFIX}|{intent['id']}|{intent['signature']}",
         "title": f"Payment Intent {invoice['code']}",
+    }
+
+
+def allowed_remediation_options(state, record, now):
+    invoice = find_invoice(state, record["order"])
+    has_open_invoice = bool(invoice and invoice["status"] == "open")
+    has_replacement_active = any(
+        item["order"] == record["order"] and item["id"] != record["intentId"]
+        and item["status"] == "active" and item["expiresAt"] > now
+        for item in state.get("paymentIntents", [])
+    )
+    resolution = (record.get("remediation") or {}).get("resolution") or {}
+    options = []
+    if has_open_invoice and not has_replacement_active and resolution.get("action") != "reissue_intent":
+        options.append({
+            "id": "reissue_intent",
+            "label": f"Khóa mã lỗi & phát hành QR mới cho {record['order']}",
+            "description": "Giữ khóa vĩnh viễn mã QR hiện tại và tạo Payment Intent mới có chữ ký, nonce mới cho hóa đơn đang mở.",
+        })
+    options.append({
+        "id": "recheck_slip",
+        "label": "Hỏi khách đối chiếu lại phiếu trên màn Thanh toán",
+        "description": "Giữ trạng thái chặn với mã hiện tại và hướng dẫn khách kiểm tra lại mã đơn in trên phiếu trước khi quét lại.",
+    })
+    options.append({
+        "id": "keep_hold",
+        "label": "Giữ nguyên Safety Hold & kết thúc rà soát",
+        "description": "Ghi nhận giữ nguyên Safety Hold trên hồ sơ TrustOps; không giải phóng giao dịch và không phát hành mã mới.",
+    })
+    return options
+
+
+def local_remediation_advice(record, options, gemini_unavailable=False):
+    reasons = (record.get("policy") or {}).get("reasonCodes") or []
+    shop = SHOPS_BY_ID.get(record["merchantId"])
+    shop_name = shop.name if shop else record["merchantId"]
+    ids = [item["id"] for item in options]
+    pick = lambda preferred: preferred if preferred in ids else ids[0]
+
+    diagnosis = f"Hồ sơ {record['id']} cho hóa đơn {record['order']} ({shop_name}) đang tạm dừng để chờ xác minh thêm."
+    proposed_fix = "Giữ trạng thái Safety Hold với mã QR hiện tại, đối chiếu lại phiếu thu ngân và chỉ đi tiếp khi có mã QR hợp lệ mới."
+    follow_up_question = f"Bạn xác nhận muốn xử lý hồ sơ {record['id']} theo phương án nào dưới đây?"
+    recommended_action = pick("keep_hold")
+
+    if "INTENT_SIGNATURE_INVALID" in reasons:
+        diagnosis = f"Chữ ký HMAC trên mã QR không khớp với bản ghi đã phát hành cho hóa đơn {record['order']} (có thể mã bị lỗi sao chép/in ấn hoặc bị chỉnh sửa)."
+        if "reissue_intent" in ids:
+            proposed_fix = f"Giữ khóa vĩnh viễn mã QR bị lệch chữ ký này, kiểm tra quầy {shop_name} và phát hành một Payment Intent mới cho hóa đơn {record['order']}."
+            follow_up_question = f"Bạn đã kiểm tra tại quầy {shop_name} chưa? Bạn muốn khóa mã lỗi và phát hành QR mới cho hóa đơn {record['order']}, hay giữ nguyên Safety Hold?"
+        else:
+            proposed_fix = f"Giữ nguyên Safety Hold để khóa mã QR lệch chữ ký và kiểm tra lại mã trưng bày tại quầy {shop_name}."
+            follow_up_question = f"Bạn xác nhận giữ nguyên Safety Hold cho hồ sơ {record['id']} và kiểm tra lại mã QR tại quầy chứ?"
+        recommended_action = pick("reissue_intent")
+    elif "INTENT_MISMATCH" in reasons:
+        diagnosis = f"Mã QR đã ký thuộc hóa đơn {record['order']} nhưng đang được quét cùng một phiếu/quầy khác nên dữ liệu không khớp."
+        proposed_fix = "Giữ chặn lượt quét lệch hiện tại, đề nghị khách kiểm tra lại mã in trên phiếu rồi đối chiếu đúng QR tương ứng với hóa đơn của khách."
+        follow_up_question = f"Bạn muốn hướng dẫn khách kiểm tra lại mã trên phiếu ở màn Thanh toán, giữ nguyên Safety Hold, hay phát hành lại QR mới cho hóa đơn {record['order']}?"
+        recommended_action = pick("recheck_slip")
+    elif "INTENT_EXPIRED" in reasons:
+        diagnosis = f"Payment Intent cho hóa đơn {record['order']} đã quá thời hạn hiệu lực 5 phút nên không thể mở bản xem trước."
+        if "reissue_intent" in ids:
+            proposed_fix = f"Giữ đóng mã hết hạn và phát hành một Payment Intent mới cho hóa đơn {record['order']} để khách quét lại."
+            follow_up_question = f"Khách vẫn đang chờ thanh toán hóa đơn {record['order']} chứ? Bạn có muốn phát hành Payment Intent mới không?"
+        else:
+            proposed_fix = f"Giữ đóng mã hết hạn và kiểm tra trạng thái hóa đơn {record['order']} tại quầy thu ngân."
+            follow_up_question = "Bạn xác nhận giữ đóng hồ sơ hết hạn này chứ?"
+        recommended_action = pick("reissue_intent")
+    elif "CASE_REVIEWED_KEEP_HOLD" in reasons or "INTENT_HELD" in reasons:
+        diagnosis = f"Mã QR của hóa đơn {record['order']} đã bị khóa ở trạng thái Safety Hold nên mọi lượt quét lại đều tiếp tục bị chặn."
+        if "reissue_intent" in ids:
+            proposed_fix = f"Không mở khóa lại mã QR cũ; nếu khách cần thanh toán hóa đơn {record['order']}, hãy phát hành một Payment Intent hoàn toàn mới."
+            follow_up_question = f"Bạn muốn phát hành một Payment Intent mới cho hóa đơn {record['order']} (giữ khóa mã cũ), hay vẫn giữ nguyên trạng thái đóng?"
+        else:
+            proposed_fix = "Giữ nguyên trạng thái chặn cho mã QR cũ và ghi nhận kết thúc rà soát."
+            follow_up_question = f"Bạn xác nhận giữ nguyên Safety Hold cho hồ sơ {record['id']} chứ?"
+        recommended_action = pick("keep_hold")
+
+    return {
+        "source": "local_advisor",
+        "authority": "advisory-only",
+        "geminiFallback": gemini_unavailable,
+        "diagnosis": diagnosis,
+        "proposedFix": proposed_fix,
+        "followUpQuestion": follow_up_question,
+        "recommendedAction": recommended_action,
+        "options": options,
+    }
+
+
+def advise_held_case(state, data, *, remediation_outcome=None):
+    case_id = data.get("caseId")
+    if not isinstance(case_id, str) or not TRUSTFLOW_CASE_ID.fullmatch(case_id):
+        raise RequestError("Mã case TrustFlow chưa hợp lệ.")
+    record = next((item for item in state.get("cases", []) if item["id"] == case_id), None)
+    if not record:
+        raise RequestError("Không tìm thấy case TrustFlow.", 404)
+    if record["status"] not in ("held", "reviewed") and (record.get("policy") or {}).get("decision") != "HOLD":
+        raise RequestError("Chỉ case đang tạm giữ hoặc cần rà soát mới cần đề xuất xử lý lỗi.", 409)
+    now = time_ns() // 1_000_000
+    options = allowed_remediation_options(state, record, now)
+    if remediation_outcome and remediation_outcome.get("advice"):
+        base_advice = {**remediation_outcome["advice"], "options": options}
+    else:
+        gemini_unavailable = bool(remediation_outcome and remediation_outcome.get("mode") == "gemini_unavailable")
+        base_advice = local_remediation_advice(record, options, gemini_unavailable)
+    if not any(item["id"] == base_advice["recommendedAction"] for item in options):
+        base_advice["recommendedAction"] = options[0]["id"] if options else "keep_hold"
+    prev = record.get("remediation") or {}
+    prev_resolution = prev.get("resolution")
+    prev_source = prev.get("source")
+    record["remediation"] = {
+        **base_advice,
+        "generatedAt": now,
+        "resolution": prev_resolution,
+    }
+    if prev_source != base_advice["source"]:
+        actor = "TrustOps AI Advisor (Gemini)" if base_advice["source"] == "gemini" else "TrustOps AI Advisor (Local)"
+        add_case_event(
+            record, "AI_REMEDIATION_PROPOSED", actor,
+            f"Đề xuất hướng xử lý (chỉ tư vấn, chờ người dùng xác nhận): {base_advice['proposedFix']}", now,
+        )
+    return {"case": public_case(record), "remediation": record["remediation"]}
+
+
+def remediate_held_case(state, data):
+    case_id = data.get("caseId")
+    action = data.get("action")
+    if not isinstance(case_id, str) or not TRUSTFLOW_CASE_ID.fullmatch(case_id):
+        raise RequestError("Mã case TrustFlow chưa hợp lệ.")
+    if action not in ("keep_hold", "reissue_intent", "recheck_slip"):
+        raise RequestError("Phương án xử lý không hợp lệ. Không tác nhân nào được phép tự giải phóng giao dịch.")
+    record = next((item for item in state.get("cases", []) if item["id"] == case_id), None)
+    if not record:
+        raise RequestError("Không tìm thấy case TrustFlow.", 404)
+    if record["status"] not in ("held", "reviewed") and (record.get("policy") or {}).get("decision") != "HOLD":
+        raise RequestError("Chỉ case đang tạm giữ hoặc đã rà soát mới có thể xác nhận xử lý.", 409)
+    raw_note = data.get("note")
+    note_text = re.sub(r"\s+", " ", raw_note).strip()[:200] if isinstance(raw_note, str) else ""
+    now = time_ns() // 1_000_000
+    payment_intent = next((item for item in state.get("paymentIntents", []) if item["id"] == record["intentId"]), None)
+    if payment_intent and payment_intent["status"] == "active":
+        payment_intent["status"] = "held"
+    was_held = record["status"] == "held"
+    record["status"] = "reviewed"
+
+    if not record.get("remediation"):
+        options = allowed_remediation_options(state, record, now)
+        record["remediation"] = {**local_remediation_advice(record, options, False), "generatedAt": now, "resolution": None}
+
+    new_intent = None
+    open_checkout_order = None
+    label = "Giữ nguyên Safety Hold"
+    suffix = f" Ghi chú: {note_text}" if note_text else ""
+
+    if action == "keep_hold":
+        label = "Giữ nguyên Safety Hold & kết thúc rà soát"
+        add_case_event(
+            record, "HOLD_REVIEWED" if was_held else "REMEDIATION_CONFIRMED", "TrustOps reviewer",
+            f"Người dùng xác nhận giữ Safety Hold; không có giao dịch nào được giải phóng.{suffix}", now,
+        )
+    elif action == "recheck_slip":
+        label = "Yêu cầu khách kiểm tra lại mã trên phiếu"
+        open_checkout_order = record["order"]
+        if was_held:
+            add_case_event(
+                record, "HOLD_REVIEWED", "TrustOps reviewer",
+                "Giữ Safety Hold cho mã QR hiện tại trước khi hướng dẫn khách đối chiếu lại phiếu.", now,
+            )
+        add_case_event(
+            record, "REMEDIATION_CONFIRMED", "TrustOps reviewer",
+            f"Người dùng xác nhận phương án hướng dẫn khách kiểm tra lại mã đơn trên phiếu.{suffix}", now,
+        )
+    elif action == "reissue_intent":
+        label = f"Khóa mã lỗi & phát hành Payment Intent mới cho {record['order']}"
+        if ((record.get("remediation") or {}).get("resolution") or {}).get("action") == "reissue_intent":
+            raise RequestError("Case này đã phát hành Payment Intent thay thế trước đó.", 409)
+        if was_held:
+            add_case_event(
+                record, "HOLD_REVIEWED", "TrustOps reviewer",
+                "Giữ khóa vĩnh viễn mã QR lỗi theo xác nhận của người dùng trước khi cấp mã mới.", now,
+            )
+        new_intent = create_payment_intent(
+            state, {"order": record["order"]}, allow_supersede_held=True, parent_case_id=record["id"],
+        )
+        add_case_event(
+            record, "REMEDIATION_REISSUED", "TrustOps reviewer",
+            f"Người dùng xác nhận phát hành Payment Intent mới ({new_intent['case']['id']}) cho hóa đơn {record['order']}; mã QR cũ vẫn bị khóa.{suffix}", now,
+        )
+
+    record["remediation"] = {
+        **record["remediation"],
+        "options": allowed_remediation_options(state, record, now),
+        "resolution": {
+            "action": action,
+            "label": label,
+            "note": note_text or None,
+            "resolvedAt": now,
+            "newCaseId": new_intent["case"]["id"] if new_intent else None,
+            "newIntentId": new_intent["intent"]["id"] if new_intent else None,
+        },
+    }
+    return {
+        "case": public_case(record),
+        "remediation": record["remediation"],
+        "newIntent": new_intent,
+        "openCheckoutOrder": open_checkout_order,
     }
 
 

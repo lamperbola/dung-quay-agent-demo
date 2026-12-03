@@ -7,8 +7,11 @@ import logging
 import os
 import re
 
-from .agent import RequestError, normalize_order, rank_nearby
+from .agent import (
+    TRUSTFLOW_CASE_ID, RequestError, allowed_remediation_options, normalize_order, rank_nearby,
+)
 from .demo_data import HISTORY, LOCATIONS_BY_ID, SHOPS_BY_ID
+from time import time_ns
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite")
@@ -20,6 +23,13 @@ INSTRUCTION = (
 AMOUNT_INSTRUCTION = (
     "Choose the most likely payment amount option based on visit frequency and current hour. "
     "Return ask if there is no clear favorite. Keep reason short in Vietnamese (under 110 characters)."
+)
+REMEDIATION_INSTRUCTION = (
+    "You are an advisory-only TrustOps assistant for a simulated payment verification demo. "
+    "Explain the detected issue calmly and neutrally in Vietnamese (never accuse fraud without proof), "
+    "propose a concrete safe fix (never suggest silently releasing a HOLD or moving money automatically), "
+    "and ask a direct confirmation question back to the user/operator so they choose one of allowedActions. "
+    "Keep diagnosis under 220 chars, proposedFix under 250 chars, and followUpQuestion under 220 chars."
 )
 
 
@@ -81,6 +91,88 @@ def request_amount_choice(api_key, model, evidence, choices):
         },
     }
     return _call_gemini_json(api_key, model, AMOUNT_INSTRUCTION, evidence, schema)
+
+
+def request_remediation_advice(api_key, model, evidence, allowed_ids):
+    schema = {
+        "type": "OBJECT",
+        "required": ["diagnosis", "proposedFix", "followUpQuestion", "recommendedAction"],
+        "properties": {
+            "diagnosis": {"type": "STRING"},
+            "proposedFix": {"type": "STRING"},
+            "followUpQuestion": {"type": "STRING"},
+            "recommendedAction": {"type": "STRING", "enum": allowed_ids},
+        },
+    }
+    return _call_gemini_json(api_key, model, REMEDIATION_INSTRUCTION, evidence, schema)
+
+
+def remediation_advice(state, data, api_key, model):
+    engine = data.get("engine")
+    if engine not in (None, "", "local", "gemini"):
+        raise RequestError("Chế độ tư vấn không hợp lệ.")
+    case_id = data.get("caseId")
+    if not isinstance(case_id, str) or not TRUSTFLOW_CASE_ID.fullmatch(case_id):
+        raise RequestError("Mã case TrustFlow chưa hợp lệ.")
+    record = next((item for item in state.get("cases", []) if item["id"] == case_id), None)
+    if not record:
+        raise RequestError("Không tìm thấy case TrustFlow.", 404)
+    if record["status"] not in ("held", "reviewed") and (record.get("policy") or {}).get("decision") != "HOLD":
+        raise RequestError("Chỉ case đang tạm giữ hoặc cần rà soát mới cần đề xuất xử lý lỗi.", 409)
+    now = time_ns() // 1_000_000
+    options = allowed_remediation_options(state, record, now)
+    if engine == "local" or not api_key:
+        return {"mode": "local", "advice": None}
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", model):
+        return {"mode": "gemini_unavailable", "advice": None}
+
+    shop = SHOPS_BY_ID.get(record["merchantId"])
+    shop_name = shop.name if shop else record["merchantId"]
+    allowed_ids = [item["id"] for item in options]
+    evidence = {
+        "caseId": record["id"],
+        "order": record["order"],
+        "merchant": shop_name,
+        "caseStatus": record["status"],
+        "policyDecision": (record.get("policy") or {}).get("decision") or "HOLD",
+        "reasonCodes": (record.get("policy") or {}).get("reasonCodes") or [],
+        "failedSteps": [
+            {"agent": item["agent"], "status": item["status"], "authority": item["authority"]}
+            for item in record.get("agentRun", []) if item.get("status") != "passed"
+        ],
+        "allowedActions": [{"id": item["id"], "label": item["label"]} for item in options],
+    }
+    for current in [model, *_fallback_models(model)]:
+        try:
+            reply = request_remediation_advice(api_key, current, evidence, allowed_ids)
+            recommended = reply.get("recommendedAction")
+            if recommended not in allowed_ids:
+                return {"mode": "gemini_unavailable", "advice": None}
+            diagnosis = str(reply.get("diagnosis") or "").strip()[:260]
+            proposed_fix = str(reply.get("proposedFix") or "").strip()[:300]
+            follow_up = str(reply.get("followUpQuestion") or "").strip()[:260]
+            if not diagnosis or not proposed_fix or not follow_up:
+                return {"mode": "gemini_unavailable", "advice": None}
+            return {
+                "mode": "gemini",
+                "advice": {
+                    "source": "gemini",
+                    "authority": "advisory-only",
+                    "geminiFallback": False,
+                    "diagnosis": diagnosis,
+                    "proposedFix": proposed_fix,
+                    "followUpQuestion": follow_up,
+                    "recommendedAction": recommended,
+                    "options": options,
+                },
+            }
+        except (_TransientGeminiError, HTTPException, OSError) as error:
+            logging.warning("Gemini remediation transient failure (%s): %s", current, error)
+            continue
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
+            logging.warning("Gemini remediation advice unavailable: %s", error)
+            return {"mode": "gemini_unavailable", "advice": None}
+    return {"mode": "gemini_unavailable", "advice": None}
 
 
 def amount_choice(state, data, resolved_shop_id, api_key, model):

@@ -1,52 +1,73 @@
-# Hướng dẫn sử dụng Đúng Quầy
+# Hướng dẫn sử dụng Đúng Quầy · TrustFlow
 
-Sau khi khởi động máy chủ, mở [bản demo](http://127.0.0.1:8788/) trên trình duyệt. Vị trí, hóa đơn, QR và giao dịch trong tài liệu đều dùng dữ liệu mô phỏng. [Hướng dẫn cài đặt](HUONG-DAN-CAI-DAT.md).
+- **Bản chạy trực tuyến (không cần đăng nhập):** [https://dy6t5xgka2qr7.cloudfront.net/](https://dy6t5xgka2qr7.cloudfront.net/)
+- **Chạy cục bộ:** Mở `http://127.0.0.1:8787` (Node.js) hoặc `http://127.0.0.1:8788` (Python). Xem [Hướng dẫn cài đặt](HUONG-DAN-CAI-DAT.md).
 
-## Thử ca hai quầy cùng giá 35.000 ₫
+> Vị trí, hóa đơn, mã QR, Payment Intent và sổ giao dịch trong bản demo đều là dữ liệu mô phỏng (không kết nối ví MoMo thật). Mỗi trình duyệt có một phiên demo riêng; có thể bấm **Phiên demo mới** ở góc trên bên phải bất kỳ lúc nào để đặt lại dữ liệu.
 
-1. Vào **Thanh toán** và chọn **Hai quầy cùng giá 35.000 ₫** trong **Kịch bản demo**. Trong **Vị trí mô phỏng**, chọn **Giữa hai quầy sảnh A · ±18 m** nếu cần. Cơm Góc Sân và Bún Quầy 02 cùng nằm trong vùng sai số nên agent yêu cầu thêm mã trên phiếu hoặc lựa chọn của bạn.
-2. Bấm **Tra mã trên phiếu** để dùng phiếu mẫu `B-3502`. Bạn cũng có thể nhập `B-3502` vào **Mã trên phiếu** rồi bấm **Tra mã**. Agent xác định **Bún Quầy 02** và lấy **35.000 ₫** từ hóa đơn thu ngân.
-3. Trong **Mã QR**, giữ chế độ **Mã mẫu**. Ở **QR mẫu trên cùng hóa đơn**, chọn **QR lệch người nhận (mẫu)** rồi bấm **Kiểm tra QR**. Màn hình hiện **Không khớp** và bảng cho thấy người nhận đọc từ QR khác hồ sơ quầy.
-4. Bấm **Kiểm tra lại**, chọn **QR hóa đơn**, rồi bấm **Kiểm tra QR** lần nữa. Khi thấy **Khớp**, kiểm tra quầy, người nhận và nguồn số tiền trong **Bản xem trước**.
-5. Bấm **Xác nhận giao dịch mô phỏng** rồi chọn **Xem sổ giao dịch** để kiểm tra bản ghi cùng mã đơn `B-3502`.
+## 1. Thử chế độ `Gemini Agent` / `Local Ranker` và gợi ý số tiền
 
-Khung **Agent xử lý thế nào?** cho biết căn cứ vừa dùng, quyết định hiện tại và thao tác tiếp theo. Mở **Nhật ký xử lý** để đọc từng bước backend đã thực hiện.
+1. Trên thanh công cụ phía trên, có nút chuyển giữa **`Local Ranker`** và **`Gemini Agent`**. Trên bản trực tuyến, **Gemini Agent** (`gemini-3.5-flash-lite`) đã được cấu hình sẵn.
+2. Vào tab **Thanh toán**, chọn kịch bản **Quầy quen, QR tĩnh** (vị trí **Trước quầy cơm · ±7 m**).
+3. Agent gợi ý **Cơm Góc Sân** và điền sẵn mức tiền tham khảo **`35.000 ₫`** dựa trên lịch sử từng trả vào khung giờ trưa, kèm lý do ngắn (khách có thể sửa lại số tiền hoặc chọn mức khác).
+4. Chuyển qua lại giữa **`Gemini Agent`** và **`Local Ranker`**, sau đó xem khung **Agent xử lý thế nào?** và **Nhật ký xử lý** để đối chiếu cách giải thích của từng chế độ.
+5. Chọn tiếp kịch bản **Hóa đơn đổi thành 49.000 ₫** để kiểm tra quy tắc: khi thu ngân có hóa đơn (`A-4901`), số tiền từ hóa đơn luôn được ưu tiên dùng thay cho mức gợi ý từ lịch sử.
 
-Để thử riêng bước dùng Gemini, chọn **Quầy quen, QR tĩnh** và bật vị trí mô phỏng. Trong **Nhật ký xử lý**, dòng **Tham khảo Gemini** cho biết quầy model đề xuất hoặc lý do cần hỏi thêm. Dòng **Đề xuất cục bộ** cho biết máy chủ đang chạy demo bằng bộ xếp hạng cục bộ. Khi bạn chọn quầy thủ công hoặc tra mã trên phiếu, agent dùng trực tiếp hồ sơ quầy và hóa đơn.
+## 2. Thử tình huống hai quầy cùng giá `35.000 ₫`
 
-## Các kịch bản khác
+1. Chọn kịch bản **Hai quầy cùng giá 35.000 ₫** (vị trí **Giữa hai quầy sảnh A · ±18 m**). Vì *Cơm Góc Sân* và *Bún Quầy 02* cùng nằm trong vùng sai số, agent không tự chọn mà hỏi thêm mã trên phiếu hoặc lựa chọn của khách.
+2. Bấm **Tra mã trên phiếu** để nhập phiếu mẫu `B-3502` (hoặc gõ `B-3502` vào ô **Mã trên phiếu** rồi bấm **Tra mã**). Agent xác định **Bún Quầy 02** và lấy **35.000 ₫** từ hóa đơn thu ngân.
+3. Trong mục **Mã QR**, ở **QR mẫu trên cùng hóa đơn**, chọn **QR lệch người nhận (mẫu)** rồi bấm **Kiểm tra QR**. Màn hình báo **Không khớp** và đánh dấu chênh lệch ở dòng **Người nhận**.
+4. Bấm **Kiểm tra lại**, đổi sang **QR hóa đơn**, rồi bấm **Kiểm tra QR**. Khi thấy **Khớp**, đối chiếu thông tin trong **Bản xem trước** rồi bấm **Xác nhận giao dịch mô phỏng**, sau đó chọn **Xem sổ giao dịch** để xem bản ghi của `B-3502`.
 
-Chọn từng mục trong **Kịch bản demo** trên màn hình **Thanh toán**.
+## 3. Thử luồng TrustFlow (QR có chữ ký `QTF1` và `TrustOps`)
 
-| Kịch bản | Thao tác và kết quả cần thấy |
-| --- | --- |
-| **Quầy quen, QR tĩnh** | Chọn vị trí **Trước quầy cơm · ±7 m** nếu cần. Agent gợi ý Cơm Góc Sân và chọn QR của quầy. Chọn một mức từng trả hoặc nhập số tiền, sau đó bấm **Kiểm tra QR**. |
-| **Hóa đơn đổi thành 49.000 ₫** | Bấm **Kiểm tra QR** và xem bản xem trước. Số tiền là 49.000 ₫ từ hóa đơn `A-4901`. |
-| **QR ghi người nhận khác** | Bấm **Kiểm tra QR**. Trạng thái **Không khớp** đánh dấu chênh lệch ở dòng người nhận. |
-| **QR sai số tiền hóa đơn** | Bấm **Kiểm tra QR**. Bảng hiển thị 49.000 ₫ trong hóa đơn và 35.000 ₫ đọc từ QR. |
-| **QR chứa liên kết ngoài** | Bấm **Kiểm tra QR** để xem trạng thái **Cần xác minh**. |
-| **Xác nhận hai lần** | Kiểm tra QR, xác nhận rồi bấm **Gửi lại xác nhận**. Hai lượt trả cùng mã giao dịch và sổ chỉ tăng một bản ghi. |
-| **Tắt vị trí, tra phiếu cà phê** | Khi agent hỏi quầy, bấm **Tra mã trên phiếu**. Phiếu C-2901 xác định Cà phê Hiên và số tiền 29.000 ₫. |
-| **Quét hóa đơn khi chưa đưa phiếu** | Bấm **Kiểm tra QR**. Agent cần nguồn độc lập cho số tiền. Bấm **Tra mã trên phiếu** và kiểm tra lại với A-4901 để mở bản xem trước. |
-| **Cùng quầy, quét nhầm đơn bên cạnh** | Kiểm tra QR A-3501 với phiếu A-4901. Người nhận khớp, mã đơn và số tiền khác nhau. |
-| **QR hóa đơn bị lỗi CRC** | Bấm **Kiểm tra QR**. Nhật ký dừng ở bước đọc mã và yêu cầu lấy lại QR tại quầy. |
-| **VietQR đúng giá, chưa rõ chủ tài khoản** | Bấm **Kiểm tra QR** với chuỗi mẫu điền sẵn. Số tiền 49.000 ₫ khớp nhưng chủ tài khoản vẫn cần được xác minh. |
-| **QR MoMo cá nhân lệch số tiền** | Bấm **Kiểm tra QR** với chuỗi MoMo `2\|99\|...` điền sẵn. Agent giải mã định dạng MoMo và chặn giao dịch do số tiền 35.000 ₫ khác hóa đơn 49.000 ₫. |
-| **Thu ngân phát hành QR có chữ ký** | Bấm **Lấy QR từ thu ngân** rồi **Kiểm tra QR**. Xem kết quả của từng agent, sau đó tự xác nhận giao dịch mô phỏng. |
-| **QR có chữ ký thuộc một hóa đơn khác** | Bấm **Lấy QR từ thu ngân** rồi **Kiểm tra QR**. Yêu cầu đã ký của A-4901 được kiểm tra với phiếu A-3501. Mở hồ sơ TrustOps để xem lý do giữ giao dịch. |
-| **QR có chữ ký bị sửa chữ ký** | Bấm **Lấy QR từ thu ngân** rồi **Kiểm tra QR**. Chữ ký bị sửa 1 ký tự khiến Policy Guardian chuyển sang **HOLD** (`INTENT_SIGNATURE_INVALID`) và ghi sự kiện vào TrustOps. |
+1. Chọn **Thu ngân phát hành QR có chữ ký** (`C-2901`): bấm **Lấy QR từ thu ngân** → **Kiểm tra QR**. Bảng đối chiếu kiểm tra **Hóa đơn**, **Chữ ký QR** (`Hợp lệ`), **Người nhận** và **Số tiền**; Policy Guardian trả **`ALLOW`** để mở bản xem trước cho khách tự xác nhận.
+2. Chọn **QR có chữ ký bị sửa chữ ký** (`B-3502`): bấm **Lấy QR từ thu ngân** → **Kiểm tra QR**. Chữ ký mẫu bị sửa 1 ký tự khiến bảng đối chiếu báo **Chữ ký QR: Không hợp lệ**, Policy Guardian chuyển sang **`HOLD`** và không mở nút xác nhận.
+3. Bấm **Mở hồ sơ TrustOps** (hoặc sang tab **TrustOps**) để xem:
+   - Khung **Trợ lý gợi ý xử lý lỗi** (`advisory-only`, dùng **Gemini** hoặc **đề xuất cục bộ** theo nút chọn trên thanh công cụ): tự động tóm tắt **chẩn đoán lỗi**, **đề xuất cách xử lý** và **hỏi lại người dùng** xác nhận phương án an toàn (nhập ghi chú trả lời nếu muốn rồi chọn *Khóa mã lỗi & phát hành QR mới*, *Hỏi khách đối chiếu lại phiếu*, hoặc *Giữ nguyên Safety Hold*). Khi chọn phát hành QR mới, mã QR lỗi cũ vẫn bị khóa vĩnh viễn và có thể bấm **Mở luồng khách** để thanh toán bằng mã mới.
+   - Kết quả từng vai trò xử lý trong **Agent Run** (`QR Forensics`, `Payment Intent`, `Policy Guardian`) kèm phạm vi quyền (`read-only`, `can-hold-never-release`).
+   - Danh sách sự kiện **Audit Event Chain** (gồm `AI_REMEDIATION_PROPOSED`, `HOLD_REVIEWED`, `REMEDIATION_REISSUED`…).
+   - Nếu bấm **Giữ Safety Hold** (hoặc giữ khóa mã cũ) và quay lại quét lại mã QR lỗi đó, hệ thống vẫn tiếp tục chặn (`POST_REVIEW_RETRY_BLOCKED`).
 
-## Tạo hóa đơn và thử tải ảnh QR
+## 4. Theo dõi quá trình xử lý
 
-1. Vào **Thu ngân**, chọn **Quầy**, nhập **Số tiền (₫)** bằng chữ số rồi bấm **Lập hóa đơn**.
-2. Bấm **Tải QR** ở hóa đơn vừa tạo để lưu ảnh. Ở dòng hóa đơn đó trong **Hóa đơn trong phiên**, bấm **Dùng** để đưa đúng quầy và mã đơn vào màn thanh toán.
-3. Chọn **Tải ảnh QR** trong **Mã QR** và mở ảnh vừa lưu. Khi thấy **Đã đọc QR mô phỏng từ ảnh**, bấm **Kiểm tra QR**.
-4. Đối chiếu quầy, mã đơn và số tiền. Nếu kết quả **Khớp**, xác nhận rồi xem bản ghi trong **Sổ giao dịch**.
+Trong lúc thao tác, khung **Agent xử lý thế nào?** ở cột bên phải cập nhật theo từng bước:
+- **4 bước xử lý:** `1. Xác định quầy` → `2. Hồ sơ & hóa đơn` → `3. Đọc & đối chiếu QR` → `4. Kiểm soát & duyệt`.
+- **Căn cứ đã dùng**, **Quyết định hiện tại** và **Thao tác tiếp theo**.
+- **Nhật ký xử lý** mở sẵn các lệnh tool backend vừa thực hiện (`lookup_invoice`, `rank_merchants`, `gemini`, `suggest_amount`, `parse_qr`, `compare_evidence`, `payment_intent`, `policy_guardian`…).
 
-Trình duyệt đọc ảnh ngay trên thiết bị. Demo nhận ảnh PNG, JPEG, GIF, WebP và BMP tối đa 8 MB.
+## 5. Danh sách 16 kịch bản demo
 
-## Quyền riêng tư và thử lại
+Chọn từng mục trong **Kịch bản demo** trên màn hình **Thanh toán**:
 
-- Trong **Quyền riêng tư**, bật hoặc tắt **Dùng vị trí mô phỏng trong phiên** và **Dùng lịch sử mẫu để gợi ý**, rồi bấm **Áp dụng**. Khi tắt vị trí, chọn quầy thủ công hoặc tra mã trên phiếu.
-- **Xóa lịch sử mẫu** xóa dữ liệu gợi ý của phiên hiện tại.
-- Nếu hóa đơn mẫu đã được xác nhận và bạn muốn chạy lại, bấm **Phiên demo mới** để mở một bộ hóa đơn mẫu và sổ giao dịch mới.
+| Nhóm | Kịch bản | Thao tác và kết quả dự kiến |
+| --- | --- | --- |
+| Tìm quầy & số tiền | **Quầy quen, QR tĩnh** | Agent gợi ý Cơm Góc Sân và điền sẵn mức tham khảo `35.000 ₫` (có thể chuyển `Gemini Agent` / `Local Ranker` hoặc tự sửa số tiền), sau đó bấm **Kiểm tra QR**. |
+| Tìm quầy & số tiền | **Hai quầy cùng giá 35.000 ₫** | Hai quầy cùng nằm trong vùng sai số ±18 m → agent hỏi thêm căn cứ. Tra phiếu `B-3502` để chốt **Bún Quầy 02** (`35.000 ₫`). |
+| Tìm quầy & số tiền | **Hóa đơn đổi thành 49.000 ₫** | Hóa đơn `A-4901` (`49.000 ₫`) được dùng thay cho mức quen `35.000 ₫`. Bấm **Kiểm tra QR** để xem bản xem trước. |
+| Tìm quầy & số tiền | **Tắt vị trí, tra phiếu cà phê** | Tắt vị trí mô phỏng → bấm **Tra mã trên phiếu** (`C-2901`) để xác định **Cà phê Hiên** và `29.000 ₫`. |
+| Đối chiếu QR | **QR ghi người nhận khác** | Bấm **Kiểm tra QR** → trạng thái **Không khớp**, đánh dấu chênh lệch ở dòng **Người nhận**. |
+| Đối chiếu QR | **QR sai số tiền hóa đơn** | Bấm **Kiểm tra QR** → bảng đối chiếu chỉ rõ `49.000 ₫` trong hóa đơn khác `35.000 ₫` đọc từ QR. |
+| Đối chiếu QR | **QR chứa liên kết ngoài** | Bấm **Kiểm tra QR** → trạng thái **Cần xác minh**, không đi tiếp với đường dẫn ngoài. |
+| Đối chiếu QR | **Quét hóa đơn khi chưa đưa phiếu** | Bấm **Kiểm tra QR** trước → agent yêu cầu nguồn độc lập cho số tiền. Tra phiếu `A-4901` rồi kiểm tra lại để mở bản xem trước. |
+| Đối chiếu QR | **Cùng quầy, quét nhầm đơn bên cạnh** | Phiếu `A-4901` nhưng quét QR đơn `A-3501` → người nhận khớp nhưng **Mã đơn** và **Số tiền** khác nhau. |
+| Đối chiếu QR | **QR hóa đơn bị lỗi CRC** | Bấm **Kiểm tra QR** → dừng ở bước đọc mã và đề nghị lấy lại QR tại quầy. |
+| Đối chiếu QR | **VietQR đúng giá, chưa rõ chủ tài khoản** | Phân tích chuỗi VietQR mẫu khớp `49.000 ₫` nhưng vẫn yêu cầu xác minh chủ tài khoản do chưa có hồ sơ đối chiếu. |
+| Đối chiếu QR | **QR MoMo cá nhân lệch số tiền** | Phân tích chuỗi mẫu `2\|99\|...` và dừng trước bước xác nhận vì số tiền `35.000 ₫` khác hóa đơn `49.000 ₫`. |
+| Kiểm soát giao dịch | **Xác nhận hai lần** | Xác nhận giao dịch `C-2901` rồi bấm **Gửi lại xác nhận** → trả về cùng mã biên nhận và sổ chỉ ghi một bản ghi. |
+| Kiểm soát giao dịch | **Thu ngân phát hành QR có chữ ký** | Bấm **Lấy QR từ thu ngân** → **Kiểm tra QR** → `ALLOW` mở bản xem trước để khách tự xác nhận. |
+| Kiểm soát giao dịch | **QR có chữ ký thuộc một hóa đơn khác** | Phiếu `A-3501` nhưng quét QR đã ký cho `A-4901` → Policy Guardian giữ `HOLD` và ghi hồ sơ trên **TrustOps**. |
+| Kiểm soát giao dịch | **QR có chữ ký bị sửa chữ ký** | Chữ ký mẫu bị sửa 1 ký tự → dòng **Chữ ký QR: Không hợp lệ**, Policy Guardian giữ `HOLD` (`INTENT_SIGNATURE_INVALID`) và ghi nhật ký vào **TrustOps**. |
+
+## 6. Tạo hóa đơn mới và thử tải ảnh QR từ máy
+
+1. Vào tab **Thu ngân**, chọn **Quầy**, nhập **Số tiền (₫)** rồi bấm **Lập hóa đơn** (hoặc phát hành **Payment Intent** có chữ ký).
+2. Bấm **Tải QR** để lưu ảnh PNG về máy, sau đó bấm **Dùng** ở dòng hóa đơn vừa tạo để đưa thông tin sang màn **Thanh toán**.
+3. Trong mục **Mã QR**, chọn **Tải ảnh QR** và mở ảnh vừa lưu (hỗ trợ PNG, JPEG, GIF, WebP, BMP tối đa 8 MB; giải mã trên trình duyệt bằng `jsQR`).
+4. Bấm **Kiểm tra QR**, đối chiếu thông tin và xác nhận giao dịch mô phỏng, sau đó xem lại trong **Sổ giao dịch**.
+
+## 7. Quyền riêng tư và làm mới phiên
+
+- Trong mục **Quyền riêng tư**, có thể bật/tắt **Dùng vị trí mô phỏng trong phiên** và **Dùng lịch sử mẫu để gợi ý**, hoặc bấm **Xóa lịch sử mẫu** để xóa lịch sử gợi ý của phiên hiện tại.
+- Bấm **Phiên demo mới** trên thanh công cụ để tạo lại bộ hóa đơn mẫu, Payment Intent, hồ sơ TrustOps và sổ giao dịch mới.
